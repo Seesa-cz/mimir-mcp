@@ -32,25 +32,28 @@ This lets you point Mimir at your entire Obsidian vault while restricting AI wri
 - `git` — used for installation, `upgrade.sh` and the update check
 - `curl` — used by `mimir.sh` for health checks
 
-Python and all Python dependencies are managed automatically by `uv` — nothing else to install.
+Python and all Python dependencies are managed automatically by `uv` — nothing else to install. `upgrade.sh` checks these prerequisites first and stops with install hints when one is missing (`systemctl --user` is optional — only needed for autostart).
 
 ## Installation
 
 ```bash
-# Clone the repo
+# Clone the repo and run the installer
 git clone https://github.com/seesa-cz/mimir-mcp ~/.mimir
-cd ~/.mimir
+bash ~/.mimir/upgrade.sh
+```
 
-# Create your user config (required variables)
+On a fresh clone (no config yet), `upgrade.sh` checks prerequisites, asks for `index_dir`, `write_dir` (default `<index_dir>/mimir-kb`) and `port` (default `65501`), writes `~/.config/mimir/config.yaml`, installs dependencies, runs `mimir.sh --init` and starts the server. Run it again later to upgrade.
+
+Manual alternative:
+
+```bash
 mkdir -p ~/.config/mimir
 cat > ~/.config/mimir/config.yaml <<EOF
 index_dir: ~/obsidian          # read-only: your full vault
 write_dir: ~/obsidian/mimir-kb # read-write: AI writes only here
 port: 65501
 EOF
-
-# Start the server
-bash mimir.sh --start
+bash ~/.mimir/mimir.sh --start
 ```
 
 On first start, `mimir.sh --start` downloads and caches the `paraphrase-multilingual-MiniLM-L12-v2` ONNX embedding model (~120 MB) — this may take a few minutes. Run it manually at least once before relying on autostart. Subsequent starts take ~20 seconds (model already cached).
@@ -123,7 +126,7 @@ mimir.sh --reindex    # clear index DB and restart through mimir.service when en
 mimir.sh --init       # scaffold write_dir with default categories
 mimir.sh --config     # show resolved config with source per variable; the auth token value is hidden
 
-upgrade.sh            # deploy: stop → git pull → uv self update → uv sync → --reindex (through mimir.service when enabled)
+upgrade.sh            # install/upgrade: prerequisite check → fresh: config prompt → uv sync → --init → --start; existing: stop → git pull → uv self update → uv sync → --reindex (through mimir.service when enabled)
 ```
 
 > **Embedding cache:** embeddings are cached in `chroma_dir/embed_cache.db`, keyed by model and a hash of the chunk text. A full reindex re-encodes only chunks whose text is not in the cache, so `--reindex` / `upgrade.sh` take seconds instead of minutes once the cache is warm (the first run after installing, or after a model change, still encodes everything). Edited notes re-encode only their changed sections. Entries unused for 30 days are pruned after each sync. Delete `embed_cache.db` to force re-encoding everything.

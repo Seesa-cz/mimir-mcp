@@ -5,7 +5,7 @@
 ```
 mimir-mcp/                           ← git repo root (APP_DIR)
   mimir.sh                           ← server launcher (start/stop/restart/reindex/init/config)
-  upgrade.sh                         ← deploy: stop → git pull → uv self update → uv sync → --reindex
+  upgrade.sh                         ← install/upgrade: prereq check → fresh install, or stop → git pull → uv self update → uv sync → --reindex
   config.yaml.template               ← full variable reference with comments (in git)
   pyproject.toml                     ← project metadata (name: mimir, hatch-vcs versioning)
   uv.lock
@@ -50,7 +50,7 @@ mimir.sh --reindex    # clear vector DB + restart through mimir.service when ena
 mimir.sh --init       # scaffold write_dir with default categories (.mimir.yaml files)
 mimir.sh --config     # show resolved config with source per variable; auth token value hidden
 
-upgrade.sh            # mimir.sh --stop → git pull --ff-only → uv self update → uv sync → mimir.sh --reindex (through mimir.service when enabled)
+upgrade.sh            # prereq check (bash 4+, git, uv, curl; systemctl optional); fresh: git pull --ff-only → config prompt → uv sync → mimir.sh --init → --start; existing: mimir.sh --stop → git pull --ff-only → uv self update → uv sync → mimir.sh --reindex (through mimir.service when enabled)
 ```
 
 ## Module Responsibilities
@@ -59,7 +59,7 @@ upgrade.sh            # mimir.sh --stop → git pull --ff-only → uv self updat
 |---|---|
 | `src/mimir_config.sh` | 3-layer config resolver (user < app_dir < env); sourced by mimir.sh and upgrade.sh. |
 | `mimir.sh` | Process lifecycle, occupied-port checks, `mimir.service` detection for `--reindex`, version and update output from `/health`, log rotation, model meta check, model pre-download, category scaffold. |
-| `upgrade.sh` | Deployment script: stops server, pulls git, updates uv, syncs deps, triggers full reindex (through `mimir.service` when enabled). |
+| `upgrade.sh` | Install/upgrade script: checks prerequisites; on a fresh clone writes `~/.config/mimir/config.yaml` interactively, runs `--init` and `--start`; otherwise stops server, pulls git, updates uv, syncs deps, triggers full reindex (through `mimir.service` when enabled). |
 | `src/mimir/config.py` | Maps `MIMIR_*` env vars to typed `Config` dataclass. |
 | `src/mimir/store.py` | sqlite-vec+FTS5+sqlite3 vector store; dense cosine search (vec0 virtual table), BM25 keyword search (FTS5 `entries_fts`), hybrid RRF fusion with optional per-category `search_weight` applied to the fused score. `KNN_MAX` (4096) caps every knn `k`. Thread-safe via `RLock`. Embedding cache (`encode_cached`, `cache_get`/`cache_put`/`cache_prune`) in separate `embed_cache.db` with its own lock — unchanged chunk text is never re-encoded; bump `_CACHE_VERSION` when vectors for the same model change. |
 | `src/mimir/indexer.py` | File scanning, frontmatter parsing, per-section chunking, full/incremental sync, `NotesWatcher` (watchdog). Title derived from H1 heading; category derived from filesystem path relative to `write_dir`. `scan_schema()` reads `usage` + `search_weight` from `.mimir.yaml`; weight is inherited by sub-categories. |
