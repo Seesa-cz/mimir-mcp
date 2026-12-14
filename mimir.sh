@@ -2,7 +2,7 @@
 # mimir.sh — Mimir MCP server launcher
 # Configuration resolution is in src/mimir_config.sh.
 #
-# Usage: mimir.sh [--help|--status|--start|--stop|--restart|--reindex|--init|--config]
+# Usage: mimir.sh [--help|--status|--start|--stop|--restart|--reindex|--config]
 # No args: prints --help output, then --status.
 # Upgrade/deployment: use upgrade.sh
 set -euo pipefail
@@ -92,7 +92,7 @@ except Exception as e:
 
 # --- Commands ---
 cmd_help() {
-    echo "Usage: mimir.sh [--help|--status|--start|--stop|--restart|--reindex|--init|--config]"
+    echo "Usage: mimir.sh [--help|--status|--start|--stop|--restart|--reindex|--config]"
 }
 
 cmd_status() {
@@ -335,48 +335,6 @@ cmd_reindex() {
     _print_version_after_check
 }
 
-cmd_init() {
-    mimir_validate
-    local write_dir="$MIMIR_WRITE_DIR"
-    if [[ ! -d "$write_dir" ]]; then
-        echo "ERROR: MIMIR_WRITE_DIR does not exist: $write_dir" >&2
-        echo "       Create the directory first, then run --init." >&2
-        exit 1
-    fi
-    echo "This will create the default category structure in write_dir: $write_dir"
-    read -r -p "Continue? [y/N] " _confirm
-    case "$_confirm" in
-        [yY]|[yY][eE][sS]) ;;
-        *) echo "Aborted."; exit 0 ;;
-    esac
-    echo "Initializing write_dir: $write_dir"
-    local created=0 skipped=0
-
-    _init_category() {
-        local dir="$1" usage="$2"
-        local cat_dir="$write_dir/$dir"
-        local yaml="$cat_dir/.mimir.yaml"
-        mkdir -p "$cat_dir"
-        if [[ -f "$yaml" ]]; then
-            echo "  skip  $dir/.mimir.yaml (already exists)"
-            skipped=$((skipped + 1))
-        else
-            printf 'usage: "%s"\n' "$usage" > "$yaml"
-            echo "  wrote $dir/.mimir.yaml"
-            created=$((created + 1))
-        fi
-    }
-
-    _init_category "projects" \
-        "Per-project documents: stack overview, module map, architecture, data sources, design decisions. Specific to one named project or tool. Use this when the note describes how a particular system is built, not a reusable pattern."
-    _init_category "reference" \
-        "Facts, specs, credentials, API endpoints, IP plans, hardware profiles, inventories. No problem/solution framing — just 'here is the data'."
-    _init_category "solutions" \
-        "A specific problem encountered and its concrete resolution (bug fixes, troubleshooting guides, non-obvious procedures, one-time decisions), as well as generic, project-agnostic patterns and reusable snippets. Framing: 'I had problem X, here is how I solved it' or 'here is a reusable approach for Y'."
-
-    echo "done: $created created, $skipped skipped"
-}
-
 cmd_config() {
     mimir_validate
     echo "Resolved configuration:"
@@ -409,7 +367,6 @@ case "${1:-}" in
     --stop)    cmd_stop ;;
     --restart) cmd_restart ;;
     --reindex) cmd_reindex ;;
-    --init)    cmd_init ;;
     --config)  cmd_config ;;
-    *) echo "Usage: mimir.sh [--help|--status|--start|--stop|--restart|--reindex|--init|--config]" >&2; exit 1 ;;
+    *) echo "Usage: mimir.sh [--help|--status|--start|--stop|--restart|--reindex|--config]" >&2; exit 1 ;;
 esac

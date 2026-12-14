@@ -42,7 +42,7 @@ git clone https://github.com/seesa-cz/mimir-mcp ~/.mimir
 bash ~/.mimir/upgrade.sh
 ```
 
-On a fresh clone (no config yet), `upgrade.sh` checks prerequisites, asks for `index_dir`, `write_dir` (default `<index_dir>/mimir-kb`) and `port` (default `65501`), writes `~/.config/mimir/config.yaml`, installs dependencies, runs `mimir.sh --init` and starts the server. Run it again later to upgrade.
+On a fresh clone (no config yet), `upgrade.sh` checks prerequisites, asks for `index_dir`, `write_dir` (default `<index_dir>/mimir-kb`) and `port` (default `65501`), writes `~/.config/mimir/config.yaml`, installs dependencies, creates the default categories in `write_dir` and starts the server. Run it again later to upgrade.
 
 Manual alternative:
 
@@ -123,10 +123,10 @@ mimir.sh --start      # start server (idempotent); fails if the port is taken; r
 mimir.sh --stop       # stop server
 mimir.sh --restart    # stop + start
 mimir.sh --reindex    # clear index DB and restart through mimir.service when enabled (full reindex, embedding cache kept); keeps the index if the port is taken
-mimir.sh --init       # scaffold write_dir with default categories
 mimir.sh --config     # show resolved config with source per variable; the auth token value is hidden
 
-upgrade.sh            # install/upgrade: prerequisite check → fresh: config prompt → uv sync → --init → --start; existing: stop → git pull → uv self update → uv sync → --reindex (through mimir.service when enabled)
+upgrade.sh --init     # scaffold write_dir with default categories
+upgrade.sh            # install/upgrade: prerequisite check → fresh: config prompt → uv sync → default categories → --start; existing: stop → git pull → uv self update → uv sync → --reindex (through mimir.service when enabled)
 ```
 
 > **Embedding cache:** embeddings are cached in `chroma_dir/embed_cache.db`, keyed by model and a hash of the chunk text. A full reindex re-encodes only chunks whose text is not in the cache, so `--reindex` / `upgrade.sh` take seconds instead of minutes once the cache is warm (the first run after installing, or after a model change, still encodes everything). Edited notes re-encode only their changed sections. Entries unused for 30 days are pruned after each sync. Delete `embed_cache.db` to force re-encoding everything.
@@ -209,7 +209,7 @@ Categories are filesystem-driven. A directory is a valid category if it contains
 usage: "A specific problem encountered and its concrete resolution. Bug fixes, troubleshooting guides, non-obvious procedures. Framing: 'I had problem X, here is how I solved it'."
 ```
 
-`mimir.sh --init` scaffolds `write_dir` with three default categories (`projects`, `reference`, `solutions`). It skips directories that already have a `.mimir.yaml`. Add more with `add_category(category, usage)` as your needs grow.
+`upgrade.sh --init` scaffolds `write_dir` with three default categories (`projects`, `reference`, `solutions`). It skips directories that already have a `.mimir.yaml`. Add more with `add_category(category, usage)` as your needs grow.
 
 Hierarchy is unlimited: `solutions`, `solutions/gis`, `solutions/gis/prague`. `search_notes(category="solutions")` matches `solutions` and all sub-categories. An unknown category name is an error, not a silently ignored filter.
 

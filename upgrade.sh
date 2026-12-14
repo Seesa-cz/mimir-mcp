@@ -2,17 +2,48 @@
 # upgrade.sh — install or upgrade the mimir installation in its own directory
 #
 # Usage:
-#   bash /path/to/mimir/upgrade.sh
+#   bash /path/to/mimir/upgrade.sh          install or upgrade
+#   bash /path/to/mimir/upgrade.sh --init   only create the default categories in write_dir
 #
 # 1. Checks prerequisites (bash 4+, git, uv, curl; systemctl optional) and stops if any is missing.
 # 2. Brings the code up to date (git pull --ff-only).
 # 3. Fresh install (no config yet): asks for index_dir / write_dir / port, writes
-#    ~/.config/mimir/config.yaml, syncs dependencies, runs mimir.sh --init and --start.
+#    ~/.config/mimir/config.yaml, syncs dependencies, creates the default categories, runs mimir.sh --start.
 #    Existing install: stop → uv self update → uv sync → mimir.sh --reindex.
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "$0")" && pwd)"
 DEFAULT_PORT=65501
+
+case "${1:-}" in
+    "")     mode=install ;;
+    --init) mode=init ;;
+    --help) echo "Usage: upgrade.sh [--init|--help]"; exit 0 ;;
+    *)      echo "Usage: upgrade.sh [--init|--help]" >&2; exit 1 ;;
+esac
+
+# Create the default category structure (<category>/.mimir.yaml) in write_dir; skips existing ones.
+init_write_dir() {
+    local write_dir="$1" dir usage yaml created=0 skipped=0
+    echo "==> Initializing write_dir: $write_dir"
+    while IFS='|' read -r dir usage; do
+        yaml="$write_dir/$dir/.mimir.yaml"
+        mkdir -p "$write_dir/$dir"
+        if [[ -f "$yaml" ]]; then
+            echo "  skip  $dir/.mimir.yaml (already exists)"
+            skipped=$((skipped + 1))
+        else
+            printf 'usage: "%s"\n' "$usage" > "$yaml"
+            echo "  wrote $dir/.mimir.yaml"
+            created=$((created + 1))
+        fi
+    done <<'CATEGORIES'
+projects|Per-project documents: stack overview, module map, architecture, data sources, design decisions. Specific to one named project or tool. Use this when the note describes how a particular system is built, not a reusable pattern.
+reference|Facts, specs, credentials, API endpoints, IP plans, hardware profiles, inventories. No problem/solution framing — just 'here is the data'.
+solutions|A specific problem encountered and its concrete resolution (bug fixes, troubleshooting guides, non-obvious procedures, one-time decisions), as well as generic, project-agnostic patterns and reusable snippets. Framing: 'I had problem X, here is how I solved it' or 'here is a reusable approach for Y'.
+CATEGORIES
+    echo "  done: $created created, $skipped skipped"
+}
 
 # --- 1. Prerequisites --------------------------------------------------------
 # Checked before sourcing mimir_config.sh, which needs bash 4 (associative arrays).
@@ -61,6 +92,22 @@ mimir_resolve_config
 
 echo "==> Deploy dir: $APP_DIR"
 
+if [[ "$mode" == init ]]; then
+    mimir_validate
+    if [[ ! -d "$MIMIR_WRITE_DIR" ]]; then
+        echo "ERROR: MIMIR_WRITE_DIR does not exist: $MIMIR_WRITE_DIR" >&2
+        echo "       Create the directory first, then run upgrade.sh --init." >&2
+        exit 1
+    fi
+    echo "This will create the default category structure in write_dir: $MIMIR_WRITE_DIR"
+    read -r -p "Continue? [y/N] " _confirm
+    case "$_confirm" in
+        [yY]|[yY][eE][sS]) init_write_dir "$MIMIR_WRITE_DIR" ;;
+        *) echo "Aborted." ;;
+    esac
+    exit 0
+fi
+
 config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
 user_config="$config_home/mimir/config.yaml"
 if [[ -n "${MIMIR_INDEX_DIR:-}" && -n "${MIMIR_WRITE_DIR:-}" && -n "${MIMIR_PORT:-}" ]]; then
@@ -106,7 +153,7 @@ if [[ "$fresh" -eq 1 ]]; then
     echo "==> Syncing dependencies..."
     uv --directory "$APP_DIR" sync
 
-    bash "$APP_DIR/mimir.sh" --init
+    init_write_dir "$write_dir"
     echo "==> Starting server (first start downloads the embedding model, ~120 MB)..."
     bash "$APP_DIR/mimir.sh" --start
     exit 0

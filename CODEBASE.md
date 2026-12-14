@@ -4,8 +4,8 @@
 
 ```
 mimir-mcp/                           ← git repo root (APP_DIR)
-  mimir.sh                           ← server launcher (start/stop/restart/reindex/init/config)
-  upgrade.sh                         ← install/upgrade: prereq check → fresh install, or stop → git pull → uv self update → uv sync → --reindex
+  mimir.sh                           ← server launcher (start/stop/restart/reindex/config)
+  upgrade.sh                         ← install/upgrade (+ --init category scaffold): prereq check → fresh install, or stop → git pull → uv self update → uv sync → --reindex
   config.yaml.template               ← full variable reference with comments (in git)
   pyproject.toml                     ← project metadata (name: mimir, hatch-vcs versioning)
   uv.lock
@@ -47,10 +47,10 @@ mimir.sh --start      # start server (idempotent); fails if the port is taken; w
 mimir.sh --stop       # stop server (waits up to 10s for clean exit)
 mimir.sh --restart    # stop + start
 mimir.sh --reindex    # clear vector DB + restart through mimir.service when enabled (forces full reindex); keeps the index if the port is taken
-mimir.sh --init       # scaffold write_dir with default categories (.mimir.yaml files)
 mimir.sh --config     # show resolved config with source per variable; auth token value hidden
 
-upgrade.sh            # prereq check (bash 4+, git, uv, curl; systemctl optional); fresh: git pull --ff-only → config prompt → uv sync → mimir.sh --init → --start; existing: mimir.sh --stop → git pull --ff-only → uv self update → uv sync → mimir.sh --reindex (through mimir.service when enabled)
+upgrade.sh --init     # scaffold write_dir with default categories (.mimir.yaml files), asks first
+upgrade.sh            # prereq check (bash 4+, git, uv, curl; systemctl optional); fresh: git pull --ff-only → config prompt → uv sync → default categories → mimir.sh --start; existing: mimir.sh --stop → git pull --ff-only → uv self update → uv sync → mimir.sh --reindex (through mimir.service when enabled)
 ```
 
 ## Module Responsibilities
@@ -58,8 +58,8 @@ upgrade.sh            # prereq check (bash 4+, git, uv, curl; systemctl optional
 | Module | Responsibility |
 |---|---|
 | `src/mimir_config.sh` | 3-layer config resolver (user < app_dir < env); sourced by mimir.sh and upgrade.sh. |
-| `mimir.sh` | Process lifecycle, occupied-port checks, `mimir.service` detection for `--reindex`, version and update output from `/health`, log rotation, model meta check, model pre-download, category scaffold. |
-| `upgrade.sh` | Install/upgrade script: checks prerequisites; on a fresh clone writes `~/.config/mimir/config.yaml` interactively, runs `--init` and `--start`; otherwise stops server, pulls git, updates uv, syncs deps, triggers full reindex (through `mimir.service` when enabled). |
+| `mimir.sh` | Process lifecycle, occupied-port checks, `mimir.service` detection for `--reindex`, version and update output from `/health`, log rotation, model meta check, model pre-download. |
+| `upgrade.sh` | Install/upgrade script: checks prerequisites; on a fresh clone writes `~/.config/mimir/config.yaml` interactively, creates the default categories and runs `mimir.sh --start`; `--init` only creates the categories; otherwise stops server, pulls git, updates uv, syncs deps, triggers full reindex (through `mimir.service` when enabled). |
 | `src/mimir/config.py` | Maps `MIMIR_*` env vars to typed `Config` dataclass. |
 | `src/mimir/store.py` | sqlite-vec+FTS5+sqlite3 vector store; dense cosine search (vec0 virtual table), BM25 keyword search (FTS5 `entries_fts`), hybrid RRF fusion with optional per-category `search_weight` applied to the fused score. `KNN_MAX` (4096) caps every knn `k`. Thread-safe via `RLock`. Embedding cache (`encode_cached`, `cache_get`/`cache_put`/`cache_prune`) in separate `embed_cache.db` with its own lock — unchanged chunk text is never re-encoded; bump `_CACHE_VERSION` when vectors for the same model change. |
 | `src/mimir/indexer.py` | File scanning, frontmatter parsing, per-section chunking, full/incremental sync, `NotesWatcher` (watchdog). Title derived from H1 heading; category derived from filesystem path relative to `write_dir`. `scan_schema()` reads `usage` + `search_weight` from `.mimir.yaml`; weight is inherited by sub-categories. |
@@ -160,7 +160,7 @@ usage: "What goes in this category."
 EOF
 ```
 
-`usage` and optional `search_weight` (float, default 1.0 — `<1` demotes, `>1` boosts, inherited by sub-categories) are the fields read; display name is derived from the directory name. Use `edit_category(category, usage)` to update it later. Or use `mimir.sh --init` to scaffold the three default categories (`projects`, `reference`, `solutions`) at once (idempotent).
+`usage` and optional `search_weight` (float, default 1.0 — `<1` demotes, `>1` boosts, inherited by sub-categories) are the fields read; display name is derived from the directory name. Use `edit_category(category, usage)` to update it later. Or use `upgrade.sh --init` to scaffold the three default categories (`projects`, `reference`, `solutions`) at once (idempotent).
 
 ### Change embedding model
 
