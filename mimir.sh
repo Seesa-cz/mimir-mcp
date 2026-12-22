@@ -98,7 +98,7 @@ cmd_help() {
 cmd_status() {
     local health="http://127.0.0.1:${MIMIR_PORT}/health"
     local resp pid
-    resp=$(curl -sf "$health" 2>/dev/null) || { echo "not running"; return 0; }
+    resp=$(curl -sf --connect-timeout 1 "$health" 2>/dev/null) || { echo "not running"; return 0; }
     pid=$(_get_pid 2>/dev/null || echo "?")
     echo "running: PID=$pid, health status: curl http://127.0.0.1:${MIMIR_PORT}/health"
     echo "$resp"
@@ -136,7 +136,7 @@ _print_version_after_check() {
     # The check runs in the background: give it a moment, but never hold up the start.
     local resp i
     for i in 1 2 3; do
-        resp=$(curl -sf "http://127.0.0.1:${MIMIR_PORT}/health" 2>/dev/null) || return 0
+        resp=$(curl -sf --connect-timeout 1 "http://127.0.0.1:${MIMIR_PORT}/health" 2>/dev/null) || return 0
         [[ "$(_json_string update_check "$resp")" == "pending" ]] || break
         sleep 1
     done
@@ -179,7 +179,7 @@ _wait_for_sync() {
             return 1
         fi
         # Done: health reports idle AND the server logged a successful startup sync
-        resp=$(curl -sf "$health" 2>/dev/null) || true
+        resp=$(curl -sf --connect-timeout 1 "$health" 2>/dev/null) || true
         if [[ -n "$resp" ]] && echo "$resp" | grep -qE '"status"\s*:\s*"ok"' \
                 && echo "$new_log" | grep -q "Startup sync: "; then
             echo "sync done"
@@ -196,11 +196,13 @@ _wait_for_sync() {
 }
 
 _port_in_use() {
-    (exec 3<>"/dev/tcp/127.0.0.1/$MIMIR_PORT") 2>/dev/null
+    # WSL2 mirrored networking may drop a SYN to a closed localhost port instead of refusing it:
+    # without the limit the connect hangs for ~2 minutes. A listening port answers at once.
+    timeout 1 bash -c 'exec 3<>"/dev/tcp/127.0.0.1/$1"' _ "$MIMIR_PORT" 2>/dev/null
 }
 
 _health_pid() {
-    curl -sf "http://127.0.0.1:${MIMIR_PORT}/health" 2>/dev/null \
+    curl -sf --connect-timeout 1 "http://127.0.0.1:${MIMIR_PORT}/health" 2>/dev/null \
         | sed -n 's/.*"pid":[[:space:]]*\([0-9][0-9]*\).*/\1/p'
 }
 
@@ -217,7 +219,7 @@ cmd_start() {
     local pid
     if pid=$(_get_pid 2>/dev/null); then
         echo "already running: PID=$pid"
-        _print_version "$(curl -sf "http://127.0.0.1:${MIMIR_PORT}/health" 2>/dev/null || true)"
+        _print_version "$(curl -sf --connect-timeout 1 "http://127.0.0.1:${MIMIR_PORT}/health" 2>/dev/null || true)"
         return 0
     fi
     _require_free_port
@@ -241,9 +243,10 @@ cmd_start() {
 
     # Wait for HTTP server (sync now runs in background → server starts in seconds)
     local health="http://127.0.0.1:${MIMIR_PORT}/health"
-    for i in $(seq 1 30); do
+    local deadline=$((SECONDS + 30))
+    while (( SECONDS < deadline )); do
         sleep 1
-        if curl -sf "$health" >/dev/null 2>&1; then
+        if curl -sf --connect-timeout 1 "$health" >/dev/null 2>&1; then
             local real_pid health_pid
             real_pid=$(cat "$PID_FILE" 2>/dev/null || echo "?")
             # The port may have been taken after the check above: /health must be our own server
@@ -254,7 +257,7 @@ cmd_start() {
                 exit 1
             fi
             echo "started: PID=$real_pid, health status: curl http://127.0.0.1:${MIMIR_PORT}/health"
-            curl -sf "$health" 2>/dev/null; echo
+            curl -sf --connect-timeout 1 "$health" 2>/dev/null; echo
             # Under systemd do not wait for the sync: it can outlast TimeoutStartSec
             [[ -z "${INVOCATION_ID:-}" ]] || exit 0
             _print_version_after_check
