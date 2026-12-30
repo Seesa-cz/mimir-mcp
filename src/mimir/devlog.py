@@ -1,12 +1,13 @@
 """Project dev history format — pure parse/render functions for TASK, PROGRESS and DECISIONS notes.
 
 Notes live in write_dir/projects/<slug>/dev/. All functions take and return the note body
-(without frontmatter) and raise DevlogError on invalid input. Lines inside ``` fences are ignored.
+(without frontmatter) and raise DevlogError on invalid input. Lines inside code fences are ignored.
 """
 
 from __future__ import annotations
 import difflib
 import re
+from dataclasses import dataclass
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 TASK_ID_RE = re.compile(r"^T\d+$")
@@ -17,6 +18,14 @@ DECISION_RE = re.compile(r"^## D(\d+) — (\d{4}-\d{2}-\d{2}) — (.*?)  \[(.+)\
 STATUS_RE = re.compile(r"^(accepted|rejected|superseded by D\d+)$")
 
 TASK_STATES = (" ", "~", "!", "x", "-")
+OPEN_STATES = ("~", "!", " ")           # in the order they are reported
+STATE_ALIASES = {
+    "todo": " ", "in_progress": "~", "in-progress": "~", "wip": "~", "blocked": "!",
+    "done": "x", "completed": "x", "cancelled": "-", "canceled": "-",
+}
+OPEN_HEADING, ARCHIVE_HEADING = "## Open", "## Archive"
+AC_RE = re.compile(r"^\s+(?:[-*+•]\s*)?AC:")
+_FENCE_OPEN_RE = re.compile(r"^\s*(?:(`{3,})[^`]*|(~{3,}).*)$")
 # Trailing annotations of a task line, rebuilt on every state change.
 _SUFFIX_RE = re.compile(r"(?: — (?:blocked|cancelled): .*?)?(?: → (D\d+(?:, D\d+)*))?$")
 
@@ -93,18 +102,32 @@ def skeleton(kind: str, slug: str, today: str) -> str:
         return (f"# Status — {slug}\n\n_Updated: {today}_\n\n## Works\n\n## In progress\n\n"
                 "## Blocked / open questions\n\n## Next step\n")
     titles = {"TASK": "Tasks", "PROGRESS": "Progress", "DECISIONS": "Decisions"}
-    return f"# {titles[kind]} — {slug}\n"
+    text = f"# {titles[kind]} — {slug}\n"
+    return text + f"\n{OPEN_HEADING}\n\n{ARCHIVE_HEADING}\n" if kind == "TASK" else text
+
+
+def _fences(lines: list[str]) -> tuple[list[int], bool]:
+    """(number of the code fence each line belongs to, 0 = none; whether the last fence is unclosed)."""
+    marks, n, fence = [], 0, ""
+    for line in lines:
+        if fence:
+            marks.append(n)
+            closing = line.strip()
+            if len(closing) >= len(fence) and set(closing) == {fence[0]}:
+                fence = ""
+            continue
+        m = _FENCE_OPEN_RE.match(line)
+        if m:
+            fence = m.group(1) or m.group(2)
+            n += 1
+        marks.append(n if m else 0)
+    return marks, bool(fence)
 
 
 def _unfenced(lines: list[str]):
-    """Yield (index, line) for lines outside ``` code fences."""
-    fenced = False
-    for i, line in enumerate(lines):
-        if line.lstrip().startswith("```"):
-            fenced = not fenced
-            continue
-        if not fenced:
-            yield i, line
+    """Yield (index, line) for lines outside code fences."""
+    marks, _ = _fences(lines)
+    return ((i, line) for i, line in enumerate(lines) if not marks[i])
 
 
 def _append_block(text: str, block: str) -> str:
@@ -117,44 +140,125 @@ def _one_line(value: str) -> str:
 
 # ── TASK ────────────────────────────────────────────────────────────────────
 
-def parse_tasks(text: str) -> dict[str, tuple[int, str]]:
-    """{task_id: (line_index, state)}; raises on duplicate IDs."""
-    out: dict[str, tuple[int, str]] = {}
-    for i, line in _unfenced(text.splitlines()):
-        m = TASK_RE.match(line)
+@dataclass
+class Task:
+    num: int
+    state: str
+    lines: list[str]        # the task line and everything indented below it
+    archived: bool = False  # found under ## Archive
+
+    @property
+    def id(self) -> str:
+        return f"T{self.num}"
+
+    @property
+    def ac(self) -> list[str]:
+        """Lines with acceptance criteria."""
+        return [line for _, line in _unfenced(self.lines) if AC_RE.match(line)]
+
+
+def split_tasks(text: str) -> tuple[str, list[Task]]:
+    """(everything that is not a task or a section heading, tasks in file order). Accepts duplicate IDs."""
+    lines = text.split("\n")
+    marks, _ = _fences(lines)
+    other: list[list[str]] = [[]]
+    tasks: list[Task] = []
+    target = other[0]           # the task or text the current line belongs to
+    blanks: list[str] = []      # blank lines whose owner is not known yet
+    archived = False
+    for i, line in enumerate(lines):
+        if marks[i] and i and marks[i] == marks[i - 1]:
+            target.append(line)
+            continue
+        if not line.strip():
+            blanks.append(line)
+            continue
+        m = None if marks[i] else TASK_RE.match(line)
         if m:
-            tid = f"T{m.group(2)}"
-            if tid in out:
-                raise DevlogError(f"Duplicate task ID {tid} — fix the note manually")
-            out[tid] = (i, m.group(1))
+            tasks.append(Task(int(m.group(2)), m.group(1), [line], archived))
+            target = tasks[-1].lines
+        elif not marks[i] and line.rstrip() in (OPEN_HEADING, ARCHIVE_HEADING):
+            archived = line.rstrip() == ARCHIVE_HEADING
+            target = []
+            other.append(target)
+        else:
+            if not marks[i] and line.startswith("#"):
+                archived = False
+            if line[0].isspace() or target is other[-1]:
+                target += blanks + [line] if target else [line]
+            else:
+                target = [line]
+                other.append(target)
+        blanks = []
+    return "\n\n".join("\n".join(part) for part in other if part), tasks
+
+
+def layout_tasks(text: str, closed: str | None = None) -> str:
+    """Rebuild the note: other content, ## Open by ID, ## Archive by closing (task `closed` goes last)."""
+    if _fences(text.split("\n"))[1]:
+        raise DevlogError("TASK contains an unclosed code fence — fix it with patch_note first")
+    head, tasks = split_tasks(text)
+    opened = sorted((t for t in tasks if t.state in OPEN_STATES), key=lambda t: t.num)
+    archive = sorted((t for t in tasks if t.state not in OPEN_STATES),
+                     key=lambda t: (t.id == closed, not t.archived))
+    parts = [head, OPEN_HEADING, "\n".join(line for t in opened for line in t.lines),
+             ARCHIVE_HEADING, "\n".join(line for t in archive for line in t.lines)]
+    return "\n\n".join(p for p in parts if p) + "\n"
+
+
+def parse_tasks(text: str) -> dict[str, Task]:
+    """{task_id: Task}; raises on duplicate IDs."""
+    out: dict[str, Task] = {}
+    for task in split_tasks(text)[1]:
+        if task.id in out:
+            raise DevlogError(f"Duplicate task ID {task.id} — fix the note manually")
+        out[task.id] = task
     return out
 
 
 def next_task_id(text: str) -> str:
-    ids = [int(t[1:]) for t in parse_tasks(text)]
-    return f"T{max(ids, default=0) + 1}"
+    return f"T{max((t.num for t in parse_tasks(text).values()), default=0) + 1}"
 
 
-def add_task(text: str, description: str, ac: list[str] | None = None) -> tuple[str, str]:
-    """Append a new open task; returns (new_text, task_id)."""
+def normalize_state(state: str) -> str:
+    """State character from a character or an alias; whitespace alone is 'todo'."""
+    key = state.strip().lower() or (" " if state else "")
+    key = STATE_ALIASES.get(key, key)
+    if key not in TASK_STATES:
+        raise DevlogError(f"Invalid state '{state}' — use one of {', '.join(repr(s) for s in TASK_STATES)} "
+                          f"or {', '.join(STATE_ALIASES)}")
+    return key
+
+
+def _ac_lines(ac: list[str] | None) -> list[str]:
+    return [f"  - AC: {_one_line(a)}" for a in ac or [] if a.strip()]
+
+
+def add_task(text: str, description: str, ac: list[str] | None = None, state: str = " ") -> tuple[str, str]:
+    """Add a new task to ## Open; returns (new_text, task_id)."""
     description = _one_line(description)
     if not description:
         raise DevlogError("description is required for a new task")
+    if state not in (" ", "~"):
+        raise DevlogError("a new task can only start as todo or in_progress — add it, then set the state with id")
     tid = next_task_id(text)
-    lines = [f"- [ ] {tid} {description}"] + [f"  - AC: {_one_line(a)}" for a in ac or [] if a.strip()]
-    body = text.rstrip("\n")
-    last = body.splitlines()[-1] if body else ""
-    sep = "\n" if TASK_RE.match(last) or last.startswith("  - ") else "\n\n"
-    return body + sep + "\n".join(lines) + "\n", tid
+    if _fences(text.split("\n"))[1]:
+        raise DevlogError("TASK contains an unclosed code fence — fix it with patch_note first")
+    lines = [f"- [{state}] {tid} {description}"] + _ac_lines(ac)
+    return layout_tasks(text.rstrip("\n") + "\n" + "\n".join(lines)), tid
 
 
-def set_task_state(text: str, task_id: str, state: str,
-                   reason: str | None = None, decision: str | None = None) -> str:
-    """Change a task's state and rebuild its trailing reason / decision annotations."""
+def set_task_state(text: str, task_id: str, state: str, reason: str | None = None,
+                   decision: str | None = None, ac: list[str] | None = None) -> str:
+    """Change a task's state, rebuild its trailing reason / decision annotations and file it in its section.
+
+    ac adds acceptance criteria to a task that has none.
+    """
     if state not in TASK_STATES:
         raise DevlogError(f"Invalid state '{state}' — use one of {', '.join(repr(s) for s in TASK_STATES)}")
     if decision is not None and not DECISION_ID_RE.match(decision):
         raise DevlogError(f"Invalid decision ID '{decision}' — expected D<number>")
+    reason = _one_line(reason or "")
     if reason and state not in ("!", "-"):
         raise DevlogError("reason is only allowed for states '!' (blocked) and '-' (cancelled)")
     if state == "!" and not reason:
@@ -164,9 +268,10 @@ def set_task_state(text: str, task_id: str, state: str,
     tasks = parse_tasks(text)
     if task_id not in tasks:
         raise DevlogError(f"Task {task_id} not found")
-    lines = text.splitlines()
-    idx, _ = tasks[task_id]
-    rest = TASK_RE.match(lines[idx]).group(3) or ""
+    task = tasks[task_id]
+    if ac and task.ac:
+        raise DevlogError(f"{task_id} already has acceptance criteria — change them with patch_note")
+    rest = TASK_RE.match(task.lines[0]).group(3) or ""
     m = _SUFFIX_RE.search(rest)
     description = rest[:m.start()]
     decisions = m.group(1).split(", ") if m.group(1) else []
@@ -174,11 +279,13 @@ def set_task_state(text: str, task_id: str, state: str,
         decisions.append(decision)
     line = f"- [{state}] {task_id} {description}".rstrip()
     if reason:
-        line += f" — {'blocked' if state == '!' else 'cancelled'}: {_one_line(reason)}"
+        line += f" — {'blocked' if state == '!' else 'cancelled'}: {reason}"
     if decisions:
         line += f" → {', '.join(decisions)}"
-    lines[idx] = line
-    return "\n".join(lines) + "\n"
+    lines = text.split("\n")
+    idx = next(i for i, old in _unfenced(lines) if old == task.lines[0])
+    lines[idx:idx + 1] = [line] + _ac_lines(ac)
+    return layout_tasks("\n".join(lines), closed=task_id if task.state in OPEN_STATES else None)
 
 
 # ── PROGRESS ────────────────────────────────────────────────────────────────

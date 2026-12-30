@@ -97,9 +97,10 @@ def test_dev_errors(t):
     t["dev_task"]("demo", description="x")
     assert t["dev_task"]("Bad/Slug", description="x").startswith("Error")
     assert t["dev_task"]("..", description="x").startswith("Error")
-    assert t["dev_task"]("demo", description="x", state="x").startswith("New task")
+    assert t["dev_task"]("demo", description="x", state="x").startswith("Error")
     assert t["dev_task"]("demo", id="T9", state="x").startswith("Error")
     assert t["dev_task"]("demo", id="T1").startswith("Error")
+    assert t["dev_task"]("demo", id="T1", state="").startswith("Error")
     assert "unknown task" in t["dev_log"]("demo", ["T7"], "s", "i")
     assert t["dev_decision"]("demo", title="t").startswith("Error")
     assert not any(Path(t["write_dir"]).glob("projects/Bad*"))
@@ -190,3 +191,29 @@ def test_every_dev_parameter_is_described(server):
     for tool in listed:
         for name, schema in tool.inputSchema["properties"].items():
             assert schema.get("description"), f"{tool.name}.{name}"
+
+
+def test_dev_task_transitions(t):
+    def set_(**kw):
+        return t["dev_task"]("demo", **kw)
+    set_(description="a", ac=["works", "fast"])
+    set_(description="b", state="in_progress")
+    task = t["write_dir"] / "projects/demo/dev/TASK.md"
+    assert "- [~] T2 b" in task.read_text()
+
+    reply = set_(id="T1", state="done")
+    assert reply.splitlines()[0] == "T1 set to [x] in kb/projects/demo/dev/TASK.md"
+    assert "Warning: T1 was never in progress." in reply and "  - AC: works\n  - AC: fast" in reply
+    assert "AC:" not in set_(id="T1", state="x")               # no transition
+    assert "[ ]" in set_(id="T1", state=" ")
+    assert "Reminder" not in set_(id="T1", state="wip")
+    assert "Warning" not in set_(id="T1", state="x")
+
+    assert "Reminder: rewrite STATUS" in set_(id="T2", state="blocked", reason="access")
+    before = tree(t)
+    assert set_(id="T1", state="~", ac="more").startswith("Error: T1 already has acceptance criteria")
+    assert set_(id="T2", state="blocked").startswith("Error")
+    assert set_(id="T2", state="cancelled").startswith("Error")
+    assert tree(t) == before
+    assert "  - AC: later" in set_(id="T2", state="x", ac="later")
+    assert "- [x] T2 b\n  - AC: later" in task.read_text()

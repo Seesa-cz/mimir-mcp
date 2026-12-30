@@ -55,7 +55,7 @@ _STATUS_PATTERNS: list[tuple[str, re.Pattern]] = [
     ("empty", re.compile(r"Knowledge base is empty|No notes found|No tags yet|No categories found")),
     ("invalid_args", re.compile(
         r"Unknown category|Path must end with \.md|limit must be|\[offset .* beyond the end"
-        r"|New task always starts|Source and target are the same|Category '.*' has \d+ note\(s\)\. Use force"
+        r"|Source and target are the same|Category '.*' has \d+ note\(s\)\. Use force"
     )),
 ]
 _NOTICE_RE = re.compile(r"^(\[[^\n]*\]\n\n)+")

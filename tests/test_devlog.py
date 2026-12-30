@@ -27,7 +27,7 @@ def test_check_slug():
 def test_parse_tasks_ignores_fences_and_gaps():
     tasks = devlog.parse_tasks(TASKS)
     assert set(tasks) == {"T1", "T3"}
-    assert tasks["T1"][1] == "x"
+    assert tasks["T1"].state == "x"
     assert devlog.next_task_id(TASKS) == "T4"
 
 
@@ -39,13 +39,13 @@ def test_parse_tasks_duplicate_id():
 def test_add_task_with_ac():
     text, tid = devlog.add_task(TASKS, "New  task\nwrapped", ["crit one", " "])
     assert tid == "T4"
-    assert text.endswith("- [ ] T4 New task wrapped\n  - AC: crit one\n")
+    assert "- [ ] T4 New task wrapped\n  - AC: crit one\n\n## Archive\n" in text
 
 
 def test_add_task_to_skeleton():
     text, tid = devlog.add_task(devlog.skeleton("TASK", "demo", "2026-11-02"), "x")
     assert tid == "T1"
-    assert text == "# Tasks — demo\n\n- [ ] T1 x\n"
+    assert text == "# Tasks — demo\n\n## Open\n\n- [ ] T1 x\n\n## Archive\n"
 
 
 def test_add_task_requires_description():
@@ -150,3 +150,96 @@ def test_similar_slugs():
     assert devlog.similar_slugs("mimir-mcp", known) == ["mimir"]
     assert devlog.similar_slugs("notwick", known) == ["notwik"]
     assert devlog.similar_slugs("zzz", known) == []
+
+
+MESSY = """# Tasks — demo
+
+Intro text
+
+- [x] T2 second
+  - AC: two
+
+  loose note of T2
+- [ ] T10 ten
+  ```
+- [ ] T98 fenced inside T10
+  ```
+## Notes
+free text
+  indented under free text
+- [-] T1 first — cancelled: no
+- [~] T3 three
+
+~~~
+- [ ] T99 fenced
+
+- [x] T97 fenced
+~~~
+- plain bullet
+"""
+
+
+def test_layout_sorts_and_loses_nothing():
+    text = devlog.layout_tasks(MESSY)
+    assert text == """# Tasks — demo
+
+Intro text
+
+## Notes
+free text
+  indented under free text
+
+~~~
+- [ ] T99 fenced
+
+- [x] T97 fenced
+~~~
+- plain bullet
+
+## Open
+
+- [~] T3 three
+- [ ] T10 ten
+  ```
+- [ ] T98 fenced inside T10
+  ```
+
+## Archive
+
+- [x] T2 second
+  - AC: two
+
+  loose note of T2
+- [-] T1 first — cancelled: no
+"""
+    assert devlog.layout_tasks(text) == text
+    assert sorted(filter(str.strip, text.splitlines())) == \
+        sorted([*filter(str.strip, MESSY.splitlines()), "## Open", "## Archive"])
+
+
+def test_close_and_reopen_moves_the_whole_task():
+    text = devlog.layout_tasks("- [ ] T1 a\n- [~] T2 b\n  - AC: works\n    detail\n- [ ] T3 c\n- [x] T4 d\n")
+    closed = devlog.set_task_state(text, "T2", "x")
+    assert closed.endswith("## Archive\n\n- [x] T4 d\n- [x] T2 b\n  - AC: works\n    detail\n")
+    assert devlog.set_task_state(closed, "T2", "~") == text
+
+
+def test_hand_edited_states_are_filed():
+    text = "## Open\n\n- [x] T1 a\n- [ ] T2 b\n\n## Archive\n\n- [x] T3 c\n- [ ] T4 d\n"
+    text = devlog.set_task_state(text, "T2", "x")
+    assert text == "## Open\n\n- [ ] T4 d\n\n## Archive\n\n- [x] T3 c\n- [x] T1 a\n- [x] T2 b\n"
+
+
+def test_unclosed_fence_is_refused():
+    with pytest.raises(DevlogError, match="unclosed"):
+        devlog.add_task("- [ ] T1 a\n```\ncode\n", "b")
+
+
+def test_normalize_state():
+    for alias, char in devlog.STATE_ALIASES.items():
+        assert devlog.normalize_state(alias.upper()) == char
+    for char in (*devlog.TASK_STATES, "X"):
+        assert devlog.normalize_state(char) == char.lower()
+    for bad in ("", "?", "finished"):
+        with pytest.raises(DevlogError):
+            devlog.normalize_state(bad)

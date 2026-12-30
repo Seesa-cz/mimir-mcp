@@ -400,6 +400,10 @@ def register_tools(mcp: FastMCP, cfg: Config, store: VectorStore, touch_fn) -> N
             raise devlog.DevlogError(_dev_missing(slug))
         return slug, dev_dir
 
+    def _status_reminder(dev_dir: Path) -> str:
+        return (f"Reminder: rewrite STATUS ({(dev_dir / 'STATUS.md').relative_to(cfg.index_dir)}) with edit_note "
+                "to match the new state.")
+
     def _dev_body(slug: str, dev_dir: Path, kind: str) -> str:
         """Body of a dev note; the skeleton when the file does not exist yet."""
         p = dev_dir / f"{kind}.md"
@@ -448,10 +452,12 @@ def register_tools(mcp: FastMCP, cfg: Config, store: VectorStore, touch_fn) -> N
         description: Annotated[str | None, Field(
             description="Text of a new task, one line; required without id, not allowed with id")] = None,
         ac: Annotated[list[str] | str | None, Field(
-            description="Acceptance criteria of a new task, one per item (or per line of text)")] = None,
+            description="Acceptance criteria, one per item (or per line of text); with id only for a task "
+                        "that has none")] = None,
         state: Annotated[str | None, Field(
-            description="New state, required with id: ' ' todo, '~' in progress, '!' blocked, "
-                        "'x' done, '-' cancelled")] = None,
+            description="'todo', 'in_progress', 'blocked' (needs reason), 'done' or 'cancelled' (needs reason or "
+                        "decision), or the characters ' ', '~', '!', 'x', '-'. Required with id; "
+                        "a new task may only be 'todo' (default) or 'in_progress'")] = None,
         reason: Annotated[str | None, Field(
             description="Why the task is blocked or cancelled; only with id and state '!' or '-'")] = None,
         decision: Annotated[str | int | None, Field(
@@ -460,7 +466,8 @@ def register_tools(mcp: FastMCP, cfg: Config, store: VectorStore, touch_fn) -> N
         """Add a task to the project's TASK.md, or change the state of an existing one.
 
         Without id: adds a new task from description (+ ac) and returns its ID; starts the project when it is new.
-        With id: sets state (+ reason, decision); the text of the task does not change.
+        With id: sets state (+ reason, decision, missing ac); the text of the task does not change.
+        Open tasks are kept under ## Open, done and cancelled ones under ## Archive.
         """
         touch_fn()
         try:
@@ -468,24 +475,33 @@ def register_tools(mcp: FastMCP, cfg: Config, store: VectorStore, touch_fn) -> N
                 slug, dev_dir = _dev_open(project, create=id is None)
                 text = _dev_body(slug, dev_dir, "TASK")
                 if id is None:
-                    if state is not None:
-                        return "New task always starts as '[ ]' — add it first, then set state with id"
                     devlog.check_unused("for a new task (without id)", reason=reason, decision=decision)
-                    text, tid = devlog.add_task(text, description or "", devlog.split_lines(ac))
+                    text, tid = devlog.add_task(text, description or "", devlog.split_lines(ac),
+                                                 " " if state is None else devlog.normalize_state(state))
                     rel, created = _dev_save(slug, dev_dir, "TASK", text)
                     return f"Added {tid} to {rel}{created}"
-                devlog.check_unused("with id — change the task text or criteria with patch_note",
-                                    description=description, ac=ac)
+                devlog.check_unused("with id — change the task text with patch_note", description=description)
                 tid = devlog.normalize_id(id, "T")
                 if state is None:
                     raise devlog.DevlogError("state is required when id is given")
+                state = devlog.normalize_state(state)
                 if decision is not None:
                     decision = devlog.normalize_id(decision, "D")
                     devlog.check_known([decision], devlog.parse_decisions(_dev_body(slug, dev_dir, "DECISIONS")),
                                        "DECISIONS")
-                text = devlog.set_task_state(text, tid, state, reason, decision)
+                before = devlog.parse_tasks(text).get(tid)
+                text = devlog.set_task_state(text, tid, state, reason, decision, devlog.split_lines(ac))
                 rel, _ = _dev_save(slug, dev_dir, "TASK", text)
-                return f"{tid} set to [{state}] in {rel}"
+                reply = f"{tid} set to [{state}] in {rel}"
+                if state == "x" and before.state != "x":
+                    if before.state == " ":
+                        reply += f"\nWarning: {tid} was never in progress."
+                    criteria = devlog.parse_tasks(text)[tid].ac
+                    if criteria:
+                        reply += "\nReminder: verify the acceptance criteria:\n" + "\n".join(criteria)
+                if state == "!" and before.state != "!":
+                    reply += f"\n{_status_reminder(dev_dir)}"
+                return reply
         except devlog.DevlogError as e:
             return f"Error: {e}"
 
