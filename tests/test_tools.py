@@ -217,3 +217,27 @@ def test_dev_task_transitions(t):
     assert tree(t) == before
     assert "  - AC: later" in set_(id="T2", state="x", ac="later")
     assert "- [x] T2 b\n  - AC: later" in task.read_text()
+
+
+def test_dev_log_warns_about_todo_tasks(t):
+    t["dev_task"]("demo", description="a")
+    t["dev_task"]("demo", description="b", state="wip")
+    reply = t["dev_log"]("demo", ["T1", "T2"], "s", "i")
+    assert "Warning: still [ ] in TASK: T1 —" in reply
+    assert "| T1, T2 | s | i |" in (t["write_dir"] / "projects/demo/dev/PROGRESS.md").read_text()
+    reply = t["dev_log"]("demo", ["T2"], "s", "i")
+    assert "Warning" not in reply
+    assert reply.splitlines()[-1].startswith("Reminder: rewrite STATUS (kb/projects/demo/dev/STATUS.md)")
+
+
+def test_dev_decision_status(t):
+    for title in ("a", "b"):
+        t["dev_decision"]("demo", title=title, context="c", decision="d")
+    note = t["write_dir"] / "projects/demo/dev/DECISIONS.md"
+    assert note.read_text().count("[accepted]") == 2
+    before = tree(t)
+    for status in (None, "", "done", "superseded by D1", "superseded by D9"):
+        assert t["dev_decision"]("demo", id="D1", status=status).startswith("Error:")
+    assert t["dev_decision"]("demo", title="t", context="c", decision="d", status="superseded by D1").startswith("Error:")
+    assert tree(t) == before
+    assert t["dev_decision"]("demo", id=1, status="superseded by D2").startswith("D1 status set to [superseded by D2]")

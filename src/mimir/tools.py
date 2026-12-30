@@ -520,11 +520,14 @@ def register_tools(mcp: FastMCP, cfg: Config, store: VectorStore, touch_fn) -> N
             with _dev_lock:
                 slug, dev_dir = _dev_open(project)
                 ids = devlog.split_ids(tasks, "T")
-                devlog.check_known(ids, devlog.parse_tasks(_dev_body(slug, dev_dir, "TASK")), "TASK")
+                known = devlog.parse_tasks(_dev_body(slug, dev_dir, "TASK"))
+                devlog.check_known(ids, known, "TASK")
                 text = devlog.append_log(_dev_body(slug, dev_dir, "PROGRESS"), datetime.now().date().isoformat(),
                                          ids, summary, implementation)
                 rel, _ = _dev_save(slug, dev_dir, "PROGRESS", text)
-                return f"Logged {', '.join(ids)} in {rel}"
+                todo = [i for i in ids if known[i].state == " "]
+                warning = f"\nWarning: still [ ] in TASK: {', '.join(todo)} — set the state with dev_task." if todo else ""
+                return f"Logged {', '.join(ids)} in {rel}{warning}\n{_status_reminder(dev_dir)}"
         except devlog.DevlogError as e:
             return f"Error: {e}"
 
@@ -544,7 +547,7 @@ def register_tools(mcp: FastMCP, cfg: Config, store: VectorStore, touch_fn) -> N
             description="Related tasks, e.g. ['T12']; must exist in TASK.md")] = None,
         status: Annotated[str | None, Field(
             description="'accepted' (default of a new decision), 'rejected' (tried and abandoned) or, "
-                        "only with id, 'superseded by D9'")] = "accepted",
+                        "only with id, 'superseded by D9'. Required with id")] = None,
         id: Annotated[str | int | None, Field(
             description="Existing decision whose status to change, e.g. 'D5'; omit to record a new one")] = None,
     ) -> str:
@@ -563,7 +566,9 @@ def register_tools(mcp: FastMCP, cfg: Config, store: VectorStore, touch_fn) -> N
                     devlog.check_unused("with id — only status can change", title=title, context=context,
                                         decision=decision, rejected=rejected, consequences=consequences, tasks=tasks)
                     did = devlog.normalize_id(id, "D")
-                    status = devlog.normalize_status(status or "")
+                    if status is None:
+                        raise devlog.DevlogError("status is required when id is given")
+                    status = devlog.normalize_status(status)
                     text = devlog.set_decision_status(text, did, status)
                     rel, _ = _dev_save(slug, dev_dir, "DECISIONS", text)
                     return f"{did} status set to [{status}] in {rel}"
@@ -571,7 +576,8 @@ def register_tools(mcp: FastMCP, cfg: Config, store: VectorStore, touch_fn) -> N
                 devlog.check_known(ids, devlog.parse_tasks(_dev_body(slug, dev_dir, "TASK")), "TASK")
                 text, did = devlog.add_decision(
                     text, datetime.now().date().isoformat(), title or "", context or "", decision or "",
-                    devlog.split_lines(rejected), consequences, ids, devlog.normalize_status(status or ""))
+                    devlog.split_lines(rejected), consequences, ids,
+                    "accepted" if status is None else devlog.normalize_status(status))
                 rel, created = _dev_save(slug, dev_dir, "DECISIONS", text)
                 return f"Added {did} to {rel}{created}"
         except devlog.DevlogError as e:
