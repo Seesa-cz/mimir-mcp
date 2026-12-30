@@ -58,7 +58,7 @@ EOF
 bash ~/.mimir/mimir.sh --start
 ```
 
-`write_dir` must exist before the start. Put comments in `config.yaml` on their own lines — text after a value becomes part of the value.
+`write_dir` must exist before the start. A `#` after a space starts a comment; quote a value that contains one.
 
 On first start, `mimir.sh --start` downloads and caches the `paraphrase-multilingual-MiniLM-L12-v2` ONNX embedding model (~120 MB) — this may take a few minutes. Run it manually at least once before relying on autostart. Subsequent starts take ~20 seconds (model already cached).
 

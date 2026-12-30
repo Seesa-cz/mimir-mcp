@@ -11,7 +11,7 @@ mimir-mcp/                           ← git repo root (APP_DIR)
   uv.lock
   README.md                          ← user documentation: install, config, tools
   CODEBASE.md                        ← this file
-  tests/                             ← pytest: devlog format, tools on a temp vault, usage log, version check
+  tests/                             ← pytest: devlog format, tools on a temp vault, usage log, version check, config.yaml parsing
   src/
     mimir_config.sh                  ← shared bash library: 3-layer config resolution
     mimir/                           ← Python package
@@ -57,7 +57,7 @@ upgrade.sh            # prereq check (bash 4+, git, uv, curl; systemctl optional
 
 | Module | Responsibility |
 |---|---|
-| `src/mimir_config.sh` | 3-layer config resolver (user < app_dir < env); sourced by mimir.sh and upgrade.sh. |
+| `src/mimir_config.sh` | 3-layer config resolver (user < app_dir < env) with a flat `key: value` parser (quotes, comments after a value); sourced by mimir.sh and upgrade.sh. |
 | `mimir.sh` | Process lifecycle, occupied-port checks, `mimir.service` detection for `--reindex`, version and update output from `/health`, log rotation, model meta check, model pre-download. |
 | `upgrade.sh` | Install/upgrade script: checks prerequisites; on a fresh clone writes `~/.config/mimir/config.yaml` interactively, creates the default categories and runs `mimir.sh --start`; `--init` only creates the categories; otherwise stops server, pulls git, updates uv, syncs deps, triggers full reindex (through `mimir.service` when enabled). |
 | `src/mimir/config.py` | Maps `MIMIR_*` env vars to typed `Config` dataclass. |

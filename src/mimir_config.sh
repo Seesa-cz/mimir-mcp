@@ -23,6 +23,8 @@ _set_var() {
 _load_yaml() {
     local file="$1" src="$2"
     [ -f "$file" ] || return 0
+    local quoted_re="^(\"([^\"]*)\"|'([^']*)')([[:space:]]+#.*)?\$"
+    local comment_re='(^|[[:space:]]+)#.*$'
     while IFS= read -r line; do
         [[ "$line" =~ ^[[:space:]]*# ]] && continue
         [[ -z "${line// }" ]] && continue
@@ -33,10 +35,12 @@ _load_yaml() {
         val="${line#*:}"
         val="${val#"${val%%[![:space:]]*}"}"
         val="${val%"${val##*[![:space:]]}"}"
-        case "$val" in
-            '"'*'"') val="${val:1:${#val}-2}" ;;
-            "'"*"'") val="${val:1:${#val}-2}" ;;
-        esac
+        # Quoted value, or plain value up to a comment (# at the start or after whitespace)
+        if [[ "$val" =~ $quoted_re ]]; then
+            val="${BASH_REMATCH[2]}${BASH_REMATCH[3]}"
+        elif [[ "$val" =~ $comment_re ]]; then
+            val="${val%"${BASH_REMATCH[0]}"}"
+        fi
         val="${val/#\~/$HOME}"
         case "$key" in
             port)                  _set_var MIMIR_PORT             "$val" "$src" ;;
