@@ -1,6 +1,7 @@
 """Tool-level tests on a temporary vault — never point these at the production vault."""
 
 import asyncio
+import re
 from pathlib import Path
 
 import frontmatter
@@ -241,3 +242,48 @@ def test_dev_decision_status(t):
     assert t["dev_decision"]("demo", title="t", context="c", decision="d", status="superseded by D1").startswith("Error:")
     assert tree(t) == before
     assert t["dev_decision"]("demo", id=1, status="superseded by D2").startswith("D1 status set to [superseded by D2]")
+
+
+def test_dev_status(t):
+    for i, state in enumerate(["todo", "wip", "todo", "wip"], 1):
+        t["dev_task"]("demo", description=f"task{i}", ac=[f"ac{i}"], state=state)
+    t["dev_task"]("demo", id=3, state="!", reason="r")
+    for title in ("first", "second", "third"):
+        t["dev_decision"]("demo", title=title, context="c", decision="d", rejected=["a", "b"])
+    for i in range(7):
+        t["dev_log"]("demo", "T2", f"row{i}", "i")
+    dev = t["write_dir"] / "projects/demo/dev"
+    before = tree(t)
+    reply = t["dev_status"]("Demo")
+    assert reply.startswith("=== MISMATCH ===\n- T2 is [~] but is not listed")
+    assert "author: mimir" not in reply and "kb/projects/demo/dev/STATUS.md" in reply
+    tasks = reply[reply.index("=== OPEN TASKS"):reply.index("=== DECISIONS")]
+    assert re.findall(r"task\d|ac\d", tasks) == ["task2", "ac2", "task4", "ac4", "task3", "ac3", "task1", "ac1"]
+    assert re.findall(r"row\d", reply) == ["row2", "row3", "row4", "row5", "row6"]
+    ranges = re.findall(r"^- D(\d) .*\(offset=(\d+), limit=(\d+)\)$", reply, re.MULTILINE)
+    assert len(ranges) == 3
+    for (num, offset, limit), title in zip(ranges, ("first", "second", "third")):
+        lines = t["read_note"]("kb/projects/demo/dev/DECISIONS.md", int(offset), int(limit)).splitlines()[1:]
+        assert lines[0].startswith(f"## D{num} — ") and title in lines[0] and lines[-1] == "  - b"
+        assert sum(line.startswith("## ") for line in lines) == 1
+    assert tree(t) == before
+
+    status = dev / "STATUS.md"
+    status.write_text(status.read_text().replace("## In progress\n", "## In progress\n- T2 x\n- T4 y\n"))
+    assert t["dev_status"]("demo").startswith("=== STATUS")
+    # an old file without sections gives the same tasks
+    task = dev / "TASK.md"
+    task.write_text(task.read_text().replace("## Open\n\n", "").replace("## Archive\n", ""))
+    assert tasks in t["dev_status"]("demo")
+
+
+def test_dev_status_missing_parts(t):
+    t["dev_task"]("demo", description="x")
+    dev = t["write_dir"] / "projects/demo/dev"
+    for kind in ("STATUS", "PROGRESS", "DECISIONS"):
+        (dev / f"{kind}.md").unlink()
+    before = tree(t)
+    reply = t["dev_status"]("demo")
+    assert reply.count("(missing)") == 3 and "- [ ] T1 x" in reply
+    assert "Similar projects: demo" in t["dev_status"]("demmo")
+    assert tree(t) == before

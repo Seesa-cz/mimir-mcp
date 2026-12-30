@@ -243,3 +243,24 @@ def test_normalize_state():
     for bad in ("", "?", "finished"):
         with pytest.raises(DevlogError):
             devlog.normalize_state(bad)
+
+
+def test_mismatches():
+    tasks = devlog.split_tasks("- [~] T1 a\n- [~] T2 b\n- [!] T4 d — blocked: x\n- [ ] T5 e\n")[1]
+    status = ("_Updated: 2026-11-01_\n\n## Works\n- T5 not here\n\n## In progress\n- T1 a — then T5\n"
+              "- **T4**, T9 d\n\n## Next step\n- T2\n")
+    assert devlog.mismatches(status, tasks, "## 2026-11-02\n") == [
+        "STATUS was updated 2026-11-01 but the last PROGRESS entry is from 2026-11-02",
+        "T2 is [~] but is not listed under In progress in STATUS",
+        "T4 is listed as in progress but is [!]",
+        "T9 is listed as in progress but is not in TASK",
+    ]
+    assert devlog.mismatches("## In progress\n- T1, T2 a\n", tasks, "## 2026-11-02\n") == []
+    assert devlog.mismatches(None, tasks, None) == []
+
+
+def test_unreadable_dates():
+    assert devlog.updated_date("_Updated: 2026-13-45_") is None
+    assert devlog.updated_date("# S\n\n_Updated: 2026-11-02_") == "2026-11-02"
+    rows = devlog.progress_rows(f"## 2026-13-45\n{devlog.PROGRESS_HEADER}\n| T1 | a | b |\n")
+    assert rows == [(None, "| T1 | a | b |")]

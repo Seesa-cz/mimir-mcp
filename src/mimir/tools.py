@@ -583,6 +583,47 @@ def register_tools(mcp: FastMCP, cfg: Config, store: VectorStore, touch_fn) -> N
         except devlog.DevlogError as e:
             return f"Error: {e}"
 
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    def dev_status(project: _Project) -> str:
+        """Overview of a project's dev history — call it first when starting work on a project.
+
+        Returns mismatches between the notes (if any), STATUS, open tasks, the list of decisions (with offset
+        and limit for read_note) and the last 5 PROGRESS rows. Read only; the project must exist.
+        """
+        touch_fn()
+        try:
+            with _dev_lock:
+                _, dev_dir = _dev_open(project)
+                raw = {k: p.read_text() if (p := dev_dir / f"{k}.md").exists() else None for k in devlog.KINDS}
+        except devlog.DevlogError as e:
+            return f"Error: {e}"
+        body = {k: None if v is None else frontmatter.loads(v).content for k, v in raw.items()}
+        rel = {k: (dev_dir / f"{k}.md").relative_to(cfg.index_dir) for k in devlog.KINDS}
+        tasks = devlog.split_tasks(body["TASK"] or "")[1]
+        decisions = devlog.decision_ranges(raw["DECISIONS"] or "")
+
+        problems = devlog.mismatches(body["STATUS"], tasks, body["PROGRESS"])
+        problems += [f"Duplicate task ID {i} in TASK" for i in devlog.duplicate_ids([x.id for x in tasks])]
+        problems += [f"Duplicate decision ID {i} in DECISIONS"
+                     for i in devlog.duplicate_ids([head.split()[0] for head, _, _ in decisions])]
+        parts = ["=== MISMATCH ===\n" + "\n".join(f"- {p}" for p in problems)] if problems else []
+
+        def section(kind: str, title: str, content: str) -> None:
+            parts.append(f"=== {title} ===\n" + ("(missing)" if raw[kind] is None else content or "(none)"))
+
+        status = (body["STATUS"] or "").strip()
+        if not devlog.updated_date(status):
+            status = f"(_Updated: date is missing or unreadable)\n{status}"
+        section("STATUS", f"STATUS — rewrite with edit_note: {rel['STATUS']}", status)
+        section("TASK", f"OPEN TASKS — {rel['TASK']}", "\n".join(
+            line for state in devlog.OPEN_STATES
+            for x in sorted(tasks, key=lambda x: x.num) if x.state == state for line in x.lines))
+        section("DECISIONS", f"DECISIONS — read_note path: {rel['DECISIONS']}", "\n".join(
+            f"- {head} (offset={offset}, limit={limit})" for head, offset, limit in decisions))
+        section("PROGRESS", f"LAST PROGRESS — {rel['PROGRESS']}", "\n".join(
+            f"{day or '(date missing)'} {row}" for day, row in devlog.progress_rows(body["PROGRESS"] or "")[-5:]))
+        return "\n\n".join(parts)
+
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
     def add_category(category: str, usage: str) -> str:
         """Create a new category directory with .mimir.yaml in write_dir.

@@ -7,7 +7,9 @@ Notes live in write_dir/projects/<slug>/dev/. All functions take and return the 
 from __future__ import annotations
 import difflib
 import re
+from collections import Counter
 from dataclasses import dataclass
+from datetime import date
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 TASK_ID_RE = re.compile(r"^T\d+$")
@@ -392,3 +394,87 @@ def set_decision_status(text: str, decision_id: str, status: str) -> str:
     m = DECISION_RE.match(lines[idx])
     lines[idx] = f"## {decision_id} — {m.group(2)} — {m.group(3)}  [{status}]"
     return "\n".join(lines) + "\n"
+
+
+# ── Overview (dev_status) — tolerant readers, never raise on a damaged note ──
+
+_LEADING_IDS_RE = re.compile(r"^[-*+] (?:\[.\] )?[*_`]*(T\d+(?:[*_`]*(?:\s*[,;/&+–-]\s*|\s+(?:and|a)\s+)[*_`]*T\d+)*)")
+_UPDATED_RE = re.compile(r"^_?Updated:\s*(\d{4}-\d{2}-\d{2})(?!\d)")
+
+
+def _valid_date(value: str) -> str | None:
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError:
+        return None
+
+
+def updated_date(status: str) -> str | None:
+    """Date of the `_Updated:` line of STATUS; None when missing or unreadable."""
+    for _, line in _unfenced(status.splitlines()):
+        m = _UPDATED_RE.match(line)
+        if m:
+            return _valid_date(m.group(1))
+    return None
+
+
+def progress_rows(progress: str) -> list[tuple[str | None, str]]:
+    """(date, table row) of every PROGRESS entry in file order; date None when missing or unreadable."""
+    rows: list[tuple[str | None, str]] = []
+    day = None
+    for _, line in _unfenced(progress.splitlines()):
+        if line.startswith("## "):
+            m = DATE_HEADING_RE.match(line)
+            day = _valid_date(m.group(1)) if m else None
+        elif line.startswith("|") and line not in PROGRESS_HEADER.split("\n") and not re.fullmatch(r"[|\s:-]+", line):
+            rows.append((day, line))
+    return rows
+
+
+def last_progress_date(progress: str) -> str | None:
+    days = [_valid_date(m.group(1)) for _, line in _unfenced(progress.splitlines())
+            if (m := DATE_HEADING_RE.match(line))]
+    return max((d for d in days if d), default=None)
+
+
+def decision_ranges(raw: str) -> list[tuple[str, int, int]]:
+    """(heading without '## ', offset, limit) per decision; 0-based lines of the whole file as read_note counts them."""
+    lines = raw.splitlines()
+    heads = [i for i, line in _unfenced(lines) if re.match(r"##? ", line)] + [len(lines)]
+    out = []
+    for start, end in zip(heads, heads[1:]):
+        if DECISION_RE.match(lines[start]):
+            while not lines[end - 1].strip():
+                end -= 1
+            out.append((lines[start][3:].rstrip(), start, end - start))
+    return out
+
+
+def duplicate_ids(ids: list[str]) -> list[str]:
+    return [i for i, n in Counter(ids).items() if n > 1]
+
+
+def mismatches(status: str | None, tasks: list[Task], progress: str | None) -> list[str]:
+    """Contradictions between STATUS and the other notes (None = missing note, nothing to compare)."""
+    out = []
+    if status is None:
+        return out
+    updated, last = updated_date(status), last_progress_date(progress or "")
+    if updated and last and updated < last:
+        out.append(f"STATUS was updated {updated} but the last PROGRESS entry is from {last}")
+    listed: list[str] = []      # tasks an item of the section is about
+    mentioned: set[str] = set()
+    inside = False
+    for _, line in _unfenced(status.splitlines()):
+        if re.match(r"##? ", line):
+            inside = line.strip().lower() == "## in progress"
+        elif inside:
+            mentioned.update(re.findall(r"\bT\d+\b", line))
+            m = _LEADING_IDS_RE.match(line)
+            listed += re.findall(r"T\d+", m.group(1)) if m else []
+    states = {t.id: t.state for t in tasks}
+    out += [f"{t.id} is [~] but is not listed under In progress in STATUS"
+            for t in tasks if t.state == "~" and t.id not in mentioned]
+    out += [f"{i} is listed as in progress but " + (f"is [{states[i]}]" if i in states else "is not in TASK")
+            for i in dict.fromkeys(listed) if states.get(i) != "~"]
+    return out
