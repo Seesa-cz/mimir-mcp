@@ -130,3 +130,23 @@ def test_decision_status_invalid():
             devlog.set_decision_status(text, "D1", status)
     with pytest.raises(DevlogError):
         devlog.set_decision_status(text, "D5", "rejected")
+
+
+def test_normalize_inputs():
+    assert devlog.normalize_slug("  Mimir-MCP ") == "mimir-mcp"
+    assert [devlog.normalize_id(v, "T") for v in (12, "12", "t12", " T12 ")] == ["T12"] * 4
+    assert devlog.normalize_id("d5", "D") == "D5"
+    for bad in ("", "D5", "T", "x1", True):
+        with pytest.raises(DevlogError):
+            devlog.normalize_id(bad, "T")
+    assert devlog.split_ids("T1, t2 3;4\n5", "T") == ["T1", "T2", "T3", "T4", "T5"]
+    assert devlog.split_ids([1, "T2, T1"], "T") == ["T1", "T2"]
+    assert devlog.split_lines("- one\n* two, three\n\n•four\n-\n-5 deg") == ["one", "two, three", "four", "-5 deg"]
+    assert devlog.normalize_status(" Superseded by 9") == "superseded by D9"
+
+
+def test_similar_slugs():
+    known = ["mimir", "mujcad", "mydraw.cld", "notwik"]
+    assert devlog.similar_slugs("mimir-mcp", known) == ["mimir"]
+    assert devlog.similar_slugs("notwick", known) == ["notwik"]
+    assert devlog.similar_slugs("zzz", known) == []

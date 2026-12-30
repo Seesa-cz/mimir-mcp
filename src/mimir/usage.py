@@ -45,6 +45,7 @@ _host = socket.gethostname()
 # Status of a tool call derived from its returned text (tools report failures as text,
 # not exceptions). First match wins; checked against the text without notice prefixes.
 _STATUS_PATTERNS: list[tuple[str, re.Pattern]] = [
+    ("invalid_args", re.compile(r"Error: unknown parameter")),
     ("error", re.compile(r"Error:")),
     ("denied", re.compile(r".*outside write_dir")),
     ("not_found", re.compile(r"Note not found|String not found|Category '.*' not found")),
@@ -126,6 +127,19 @@ class TrackedFastMCP(FastMCP):
 
     usage_detail: str = "summary"
 
+    def _unknown_params(self, name: str, arguments: dict[str, Any]):
+        """Refusal of a dev_* call with undeclared parameters (FastMCP would drop them silently), else None."""
+        tool = self._tool_manager.get_tool(name) if name.startswith("dev_") else None
+        if tool is None:
+            return None
+        allowed = list(tool.parameters.get("properties", {}))
+        unknown = [a for a in arguments if a not in allowed]
+        if not unknown:
+            return None
+        return tool.fn_metadata.convert_result(
+            f"Error: unknown parameter(s) {', '.join(unknown)} for {name} — nothing was written. "
+            f"Allowed: {', '.join(allowed)}")
+
     async def call_tool(self, name: str, arguments: dict[str, Any]):
         t0 = time.monotonic()
         extra: dict[str, Any] = {}
@@ -145,7 +159,9 @@ class TrackedFastMCP(FastMCP):
             record["args_len"] = lengths
         text = None
         try:
-            result = await super().call_tool(name, arguments)
+            result = self._unknown_params(name, arguments or {})
+            if result is None:
+                result = await super().call_tool(name, arguments)
             text = _result_text(result)
             record["status"] = classify(text)
             record["resp_chars"] = len(text)

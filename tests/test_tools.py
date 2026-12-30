@@ -1,12 +1,13 @@
 """Tool-level tests on a temporary vault — never point these at the production vault."""
 
+import asyncio
 from pathlib import Path
 
 import frontmatter
 import pytest
 import yaml
 
-from mimir import tools
+from mimir import tools, usage
 from mimir.config import Config
 
 
@@ -21,20 +22,42 @@ class FakeMCP:
         return deco
 
 
+def make_cfg(tmp_path):
+    index_dir = tmp_path / "vault"
+    write_dir = index_dir / "kb"
+    write_dir.mkdir(parents=True, exist_ok=True)
+    return Config(index_dir=index_dir, write_dir=write_dir, port=0, chroma_dir=tmp_path / "c", model="",
+                  idle_timeout=0, sync_interval=0, log_level="INFO", log_file=tmp_path / "l",
+                  max_log_mb=1, max_log_files=1, usage_log_file=tmp_path / "u", usage_log_detail="summary",
+                  auth_token=None, bind_host="127.0.0.1", upgrade_check=False, upgrade_check_interval=0)
+
+
 @pytest.fixture
 def t(tmp_path, monkeypatch):
     monkeypatch.setattr(tools, "index_file", lambda *a, **k: None)
-    index_dir = tmp_path / "vault"
-    write_dir = index_dir / "kb"
-    write_dir.mkdir(parents=True)
-    cfg = Config(index_dir=index_dir, write_dir=write_dir, port=0, chroma_dir=tmp_path / "c", model="",
-                 idle_timeout=0, sync_interval=0, log_level="INFO", log_file=tmp_path / "l",
-                 max_log_mb=1, max_log_files=1, usage_log_file=tmp_path / "u", usage_log_detail="summary", auth_token=None,
-                 bind_host="127.0.0.1", upgrade_check=False, upgrade_check_interval=0)
+    cfg = make_cfg(tmp_path)
     mcp = FakeMCP()
     tools.register_tools(mcp, cfg, store=None, touch_fn=lambda: None)
-    mcp.tools["write_dir"] = write_dir
+    mcp.tools["write_dir"] = cfg.write_dir
     return mcp.tools
+
+
+@pytest.fixture
+def server(t, tmp_path):
+    """The real TrackedFastMCP over the same vault as `t`."""
+    mcp = usage.TrackedFastMCP("t")
+    tools.register_tools(mcp, make_cfg(tmp_path), store=None, touch_fn=lambda: None)
+    return mcp
+
+
+def call(server, name, **args):
+    return usage._result_text(asyncio.run(server.call_tool(name, args)))
+
+
+def tree(t):
+    """{path: content} of everything in write_dir, directories included."""
+    root = t["write_dir"]
+    return {str(p.relative_to(root)): p.read_text() if p.is_file() else None for p in root.rglob("*")}
 
 
 def test_read_note_pagination(t):
@@ -51,7 +74,8 @@ def test_read_note_pagination(t):
 
 def test_dev_scaffold_and_flow(t):
     assert t["dev_task"]("demo", description="First", ac=["works"]) == \
-        "Added T1 to kb/projects/demo/dev/TASK.md"
+        "Added T1 to kb/projects/demo/dev/TASK.md\nCreated new project 'demo' in kb/projects/demo/dev/"
+    assert "Created" not in t["dev_task"]("demo", description="Second")
     dev = t["write_dir"] / "projects" / "demo" / "dev"
     assert sorted(p.name for p in dev.glob("*.md")) == ["DECISIONS.md", "PROGRESS.md", "STATUS.md", "TASK.md"]
     meta = yaml.safe_load((dev / ".mimir.yaml").read_text())
@@ -70,6 +94,7 @@ def test_dev_scaffold_and_flow(t):
 
 
 def test_dev_errors(t):
+    t["dev_task"]("demo", description="x")
     assert t["dev_task"]("Bad/Slug", description="x").startswith("Error")
     assert t["dev_task"]("..", description="x").startswith("Error")
     assert t["dev_task"]("demo", description="x", state="x").startswith("New task")
@@ -78,3 +103,90 @@ def test_dev_errors(t):
     assert "unknown task" in t["dev_log"]("demo", ["T7"], "s", "i")
     assert t["dev_decision"]("demo", title="t").startswith("Error")
     assert not any(Path(t["write_dir"]).glob("projects/Bad*"))
+
+
+def test_missing_project_is_never_created_by_accident(t):
+    t["dev_task"]("demo", description="x")
+    before = tree(t)
+    for reply in (
+        t["dev_log"]("demos", ["T1"], "s", "i"),
+        t["dev_task"]("demos", id="T1", state="~"),
+        t["dev_decision"]("demos", id="D1", status="rejected"),
+    ):
+        assert reply.startswith("Error:") and "Similar projects: demo." in reply and "dev_task(" in reply
+    for reply in (
+        t["dev_task"]("other", description="  "),
+        t["dev_task"]("other"),
+        t["dev_task"]("other", description="x", reason="r"),
+        t["dev_decision"]("other", title="t"),
+        t["dev_decision"]("other", title="t", context="c", decision="d", tasks=["T1"]),
+    ):
+        assert reply.startswith("Error:")
+    assert tree(t) == before
+
+
+def test_new_decision_starts_a_project(t):
+    assert "Created new project 'demo'" in t["dev_decision"]("demo", title="t", context="c", decision="d")
+
+
+def test_missing_notes_are_added_by_the_next_write(t):
+    t["dev_task"]("demo", description="x")
+    dev = t["write_dir"] / "projects/demo/dev"
+    (dev / "PROGRESS.md").unlink()
+    (dev / "STATUS.md").unlink()
+    assert t["dev_log"]("demo", ["T7"], "s", "i").startswith("Error:")
+    assert not (dev / "STATUS.md").exists()
+    assert "Created" not in t["dev_log"]("demo", ["T1"], "s", "i")
+    assert (dev / "STATUS.md").exists() and "| T1 | s | i |" in (dev / "PROGRESS.md").read_text()
+
+
+def test_parameters_unusable_in_the_mode_change_nothing(t):
+    t["dev_task"]("demo", description="x")
+    t["dev_decision"]("demo", title="t", context="c", decision="d")
+    before = tree(t)
+    for reply in (
+        t["dev_task"]("demo", description="y", reason="r"),
+        t["dev_task"]("demo", description="y", decision="D1"),
+        t["dev_task"]("demo", id="T1", state="~", description="y"),
+        t["dev_task"]("demo", id="T1", state="~", reason="r"),
+        t["dev_task"]("demo", id="T1", state="x", decision="D9"),
+        t["dev_decision"]("demo", id="D1", status="rejected", title="y"),
+        t["dev_decision"]("demo", id="D1", status="superseded by D9"),
+        t["dev_decision"]("demo", title="t", context="c", decision="d", tasks="T9"),
+    ):
+        assert reply.startswith("Error:"), reply
+    assert tree(t) == before
+
+
+def test_unknown_parameter_is_refused(t, server):
+    call(server, "dev_task", project="demo", description="x")
+    before = tree(t)
+    reply = call(server, "dev_task", project="demo", description="y", priority="high")
+    assert reply.startswith("Error: unknown parameter(s) priority")
+    assert "Allowed: project, id, description, ac, state, reason, decision" in reply
+    assert usage.classify(reply) == "invalid_args"
+    assert tree(t) == before
+
+
+def test_text_and_numbers_through_the_server(t, server):
+    task = t["write_dir"] / "projects/demo/dev/TASK.md"
+    call(server, "dev_task", project=" Demo ", description="x", ac="- one\n- two, three")
+    assert [line for line in task.read_text().splitlines() if "AC:" in line] == ["  - AC: one", "  - AC: two, three"]
+    for _ in range(11):
+        call(server, "dev_task", project="demo", description="y")
+    assert call(server, "dev_log", project="demo", tasks="T1, t2 3", summary="s",
+                implementation="i").startswith("Logged T1, T2, T3")
+    assert call(server, "dev_log", project="demo", tasks=[4, "5"], summary="s",
+                implementation="i").startswith("Logged T4, T5")
+    assert call(server, "dev_task", project="demo", id=12, state="~").startswith("T12 set to [~]")
+    call(server, "dev_decision", project="demo", title="t", context="c", decision="d", rejected="* a\n* b", tasks=1)
+    assert "Rejected:\n  - a\n  - b\nTasks: T1" in task.with_name("DECISIONS.md").read_text()
+    assert call(server, "dev_task", project="demo", id="12", state="x", decision=1).startswith("T12 set to [x]")
+
+
+def test_every_dev_parameter_is_described(server):
+    listed = [tool for tool in asyncio.run(server.list_tools()) if tool.name.startswith("dev_")]
+    assert len(listed) >= 3
+    for tool in listed:
+        for name, schema in tool.inputSchema["properties"].items():
+            assert schema.get("description"), f"{tool.name}.{name}"

@@ -5,6 +5,7 @@ Notes live in write_dir/projects/<slug>/dev/. All functions take and return the 
 """
 
 from __future__ import annotations
+import difflib
 import re
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
@@ -25,6 +26,60 @@ PROGRESS_HEADER = "| Task | Summary | Implementation |\n|------|---------|------
 
 class DevlogError(ValueError):
     pass
+
+
+def normalize_slug(project: str) -> str:
+    """Trim, lowercase and check a project slug."""
+    slug = project.strip().lower()
+    check_slug(slug)
+    return slug
+
+
+def similar_slugs(slug: str, known: list[str]) -> list[str]:
+    """Known slugs close to a (probably mistyped) one, best match first."""
+    out = difflib.get_close_matches(slug, known, n=5, cutoff=0.6)
+    return out + [k for k in sorted(known) if k not in out and (k in slug or slug in k)]
+
+
+def normalize_id(value: str | int, prefix: str) -> str:
+    """12, '12' and 't12' -> 'T12' (prefix 'T' or 'D')."""
+    m = re.fullmatch(rf"{prefix}?([0-9]+)", str(value).strip(), re.IGNORECASE)
+    if isinstance(value, bool) or not m:
+        raise DevlogError(f"Invalid {'task' if prefix == 'T' else 'decision'} ID '{value}' — expected {prefix}<number>")
+    return f"{prefix}{int(m.group(1))}"
+
+
+def split_ids(value: list[str | int] | str | int | None, prefix: str) -> list[str]:
+    """List or text separated by lines, commas, semicolons or spaces -> unique normalized IDs."""
+    items = value if isinstance(value, list) else [] if value is None else [value]
+    ids = [normalize_id(part, prefix) for item in items
+           for part in (re.split(r"[\s,;]+", item) if isinstance(item, str) else [item]) if part != ""]
+    return list(dict.fromkeys(ids))
+
+
+_BULLET_RE = re.compile(r"^\s*(?:[-*](?:\s+|$)|•\s*)")
+
+
+def split_lines(value: list[str] | str | None) -> list[str]:
+    """List or text with one item per line (leading bullet removed) -> non-empty items."""
+    if isinstance(value, str):
+        value = [_BULLET_RE.sub("", line) for line in value.splitlines()]
+    return [item.strip() for item in value or [] if item.strip()]
+
+
+def check_unused(mode: str, **params) -> None:
+    """Reject parameters that have no meaning in the given call mode."""
+    given = [name for name, value in params.items() if value is not None]
+    if given:
+        raise DevlogError(f"{', '.join(given)} cannot be used {mode}")
+
+
+def check_known(ids: list[str], known, note: str) -> None:
+    """All IDs must exist in the note."""
+    missing = [i for i in ids if i not in known]
+    if missing:
+        what, tool = ("task", "dev_task") if note == "TASK" else ("decision", "dev_decision")
+        raise DevlogError(f"unknown {what}(s) {', '.join(missing)} in {note} — add them with {tool} first")
 
 
 def check_slug(slug: str) -> None:
@@ -175,6 +230,16 @@ def next_decision_id(text: str) -> str:
     return f"D{max(ids, default=0) + 1}"
 
 
+def normalize_status(status: str) -> str:
+    """Trim, lowercase and check a decision status; 'superseded by 9' -> 'superseded by D9'."""
+    status = " ".join(status.split()).lower()
+    m = re.fullmatch(r"superseded by d?([0-9]+)", status)
+    if m:
+        status = f"superseded by D{int(m.group(1))}"
+    _check_status(status)
+    return status
+
+
 def _check_status(status: str) -> None:
     if not STATUS_RE.match(status):
         raise DevlogError(f"Invalid status '{status}' — use accepted, rejected or 'superseded by D<n>'")
@@ -213,6 +278,8 @@ def set_decision_status(text: str, decision_id: str, status: str) -> str:
         raise DevlogError(f"Decision {decision_id} not found")
     if status == f"superseded by {decision_id}":
         raise DevlogError("a decision cannot supersede itself")
+    if status.startswith("superseded"):
+        check_known([status.split()[-1]], decisions, "DECISIONS")
     lines = text.splitlines()
     idx, _ = decisions[decision_id]
     m = DECISION_RE.match(lines[idx])

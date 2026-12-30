@@ -7,10 +7,12 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Annotated
 import frontmatter
 import yaml
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
+from pydantic import Field
 
 from .config import Config
 from .store import VectorStore, KNN_MAX
@@ -18,6 +20,10 @@ from .indexer import index_file, scan_schema, flatten_schema, file_id, is_indexi
 from . import devlog, usage, version_check
 
 logger = logging.getLogger(__name__)
+
+# Shared dev_* parameter types — module level, FastMCP resolves the annotations from here.
+_Project = Annotated[str, Field(description="Project slug = lowercase project directory name, e.g. 'mimir-mcp'")]
+_TaskIds = list[str | int] | str | int
 
 _N_FETCH_FLOOR = 200    # min candidates per search — demotion needs alternatives to promote
 
@@ -368,17 +374,49 @@ def register_tools(mcp: FastMCP, cfg: Config, store: VectorStore, touch_fn) -> N
     # ── Project dev history (projects/<slug>/dev/) ────────────────────────────
     _dev_lock = threading.Lock()
 
-    def _dev_scaffold(project: str) -> Path:
-        """Create projects/<slug>/dev/ with categories and the four notes if missing."""
-        devlog.check_slug(project)
-        proj_dir = (cfg.write_dir / "projects" / project).resolve()
-        if not proj_dir.is_relative_to(cfg.write_dir):
-            raise devlog.DevlogError(f"Project path '{project}' is outside write_dir")
-        dev_dir = proj_dir / "dev"
+    def _dev_dir(slug: str) -> Path:
+        dev_dir = (cfg.write_dir / "projects" / slug / "dev").resolve()
+        if not dev_dir.is_relative_to(cfg.write_dir):
+            raise devlog.DevlogError(f"Project path '{slug}' is outside write_dir")
+        return dev_dir
+
+    def _dev_exists(dev_dir: Path) -> bool:
+        """A project exists when dev/ holds at least one of the four notes."""
+        return any((dev_dir / f"{kind}.md").exists() for kind in devlog.KINDS)
+
+    def _dev_missing(slug: str) -> str:
+        """Advice for a project without dev history."""
+        known = [d.parent.name for d in (cfg.write_dir / "projects").glob("*/dev") if _dev_exists(d)]
+        similar = devlog.similar_slugs(slug, known)
+        return (f"project '{slug}' has no dev history. "
+                + (f"Similar projects: {', '.join(similar)}. " if similar else "No similar project found. ")
+                + "To start a new project call dev_task(project, description)")
+
+    def _dev_open(project: str, create: bool = False) -> tuple[str, Path]:
+        """Normalized slug and dev directory; a missing project is an error unless create. Writes nothing."""
+        slug = devlog.normalize_slug(project)
+        dev_dir = _dev_dir(slug)
+        if not create and not _dev_exists(dev_dir):
+            raise devlog.DevlogError(_dev_missing(slug))
+        return slug, dev_dir
+
+    def _dev_body(slug: str, dev_dir: Path, kind: str) -> str:
+        """Body of a dev note; the skeleton when the file does not exist yet."""
+        p = dev_dir / f"{kind}.md"
+        if p.exists():
+            return frontmatter.load(str(p)).content
+        return devlog.skeleton(kind, slug, datetime.now().date().isoformat())
+
+    def _dev_save(slug: str, dev_dir: Path, kind: str, body: str) -> tuple[str, str]:
+        """Write one dev note and add whatever the project lacks (categories, other notes).
+
+        Call only under _dev_lock and after all validation. Returns (display path, note about a created project).
+        """
+        created = not _dev_exists(dev_dir)
         today = datetime.now().date().isoformat()
         for d, meta in (
-            (proj_dir, {"usage": f"Project {project}: knowledge notes"}),
-            (dev_dir, {"usage": f"Project {project}: dev history (STATUS, TASK, PROGRESS, DECISIONS) "
+            (dev_dir.parent, {"usage": f"Project {slug}: knowledge notes"}),
+            (dev_dir, {"usage": f"Project {slug}: dev history (STATUS, TASK, PROGRESS, DECISIONS) "
                                 "— write via dev_task / dev_log / dev_decision, STATUS via edit_note",
                        "search_weight": 0.5}),
         ):
@@ -386,120 +424,140 @@ def register_tools(mcp: FastMCP, cfg: Config, store: VectorStore, touch_fn) -> N
                 d.mkdir(parents=True, exist_ok=True)
                 (d / ".mimir.yaml").write_text(yaml.dump(meta, allow_unicode=True, sort_keys=False))
                 _schema["ts"] = 0.0
-        for kind in devlog.KINDS:
-            p = dev_dir / f"{kind}.md"
-            if not p.exists():
-                post = frontmatter.Post(devlog.skeleton(kind, project, today),
-                                        tags=["dev-history", project], author="mimir", created=today)
-                p.write_text(frontmatter.dumps(post) + "\n")
-                index_file(p, cfg.index_dir, store, cfg.write_dir)
-        return dev_dir
-
-    def _dev_update(project: str, kind: str, fn) -> tuple[str, str]:
-        """Apply fn(body) -> (new_body, result) to a dev note under the lock; returns (result, display path)."""
-        with _dev_lock:
-            p = _dev_scaffold(project) / f"{kind}.md"
-            post = frontmatter.load(str(p))
-            new_body, result = fn(post.content)
-            post.content = new_body
+        for k in devlog.KINDS:
+            p = dev_dir / f"{k}.md"
+            if p.exists():
+                if k != kind:
+                    continue
+                post = frontmatter.load(str(p))
+            else:
+                post = frontmatter.Post(devlog.skeleton(k, slug, today),
+                                        tags=["dev-history", slug], author="mimir", created=today)
+            if k == kind:
+                post.content = body
             p.write_text(frontmatter.dumps(post) + "\n")
             index_file(p, cfg.index_dir, store, cfg.write_dir)
-            return result, str(p.relative_to(cfg.index_dir))
-
-    def _dev_body(project: str, kind: str) -> str:
-        with _dev_lock:
-            return frontmatter.load(str(_dev_scaffold(project) / f"{kind}.md")).content
+        rel = str((dev_dir / f"{kind}.md").relative_to(cfg.index_dir))
+        return rel, f"\nCreated new project '{slug}' in {dev_dir.relative_to(cfg.index_dir)}/" if created else ""
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
     def dev_task(
-        project: str,
-        id: str | None = None,
-        description: str | None = None,
-        ac: list[str] | None = None,
-        state: str | None = None,
-        reason: str | None = None,
-        decision: str | None = None,
+        project: _Project,
+        id: Annotated[str | int | None, Field(
+            description="Existing task to change, e.g. 'T12'; omit to add a new task")] = None,
+        description: Annotated[str | None, Field(
+            description="Text of a new task, one line; required without id, not allowed with id")] = None,
+        ac: Annotated[list[str] | str | None, Field(
+            description="Acceptance criteria of a new task, one per item (or per line of text)")] = None,
+        state: Annotated[str | None, Field(
+            description="New state, required with id: ' ' todo, '~' in progress, '!' blocked, "
+                        "'x' done, '-' cancelled")] = None,
+        reason: Annotated[str | None, Field(
+            description="Why the task is blocked or cancelled; only with id and state '!' or '-'")] = None,
+        decision: Annotated[str | int | None, Field(
+            description="Existing decision to link, e.g. 'D5'; only with id")] = None,
     ) -> str:
-        """Add a task or change its state in projects/<project>/dev/TASK.md.
+        """Add a task to the project's TASK.md, or change the state of an existing one.
 
-        Without id: adds '- [ ] T<next>' from description (+ ac = acceptance criteria), returns the ID.
-        With id: sets state — ' ' todo, '~' in progress, '!' blocked (needs reason),
-        'x' done, '-' cancelled (needs reason or decision). decision links a D<n>.
-
-        Args:
-            project: Project slug = lowercase project directory name.
+        Without id: adds a new task from description (+ ac) and returns its ID; starts the project when it is new.
+        With id: sets state (+ reason, decision); the text of the task does not change.
         """
         touch_fn()
         try:
-            if id is None:
-                if state is not None:
-                    return "New task always starts as '[ ]' — add it first, then set state with id"
-                result, rel = _dev_update(project, "TASK", lambda t: devlog.add_task(t, description or "", ac))
-                return f"Added {result} to {rel}"
-            def _set(t: str) -> tuple[str, str]:
+            with _dev_lock:
+                slug, dev_dir = _dev_open(project, create=id is None)
+                text = _dev_body(slug, dev_dir, "TASK")
+                if id is None:
+                    if state is not None:
+                        return "New task always starts as '[ ]' — add it first, then set state with id"
+                    devlog.check_unused("for a new task (without id)", reason=reason, decision=decision)
+                    text, tid = devlog.add_task(text, description or "", devlog.split_lines(ac))
+                    rel, created = _dev_save(slug, dev_dir, "TASK", text)
+                    return f"Added {tid} to {rel}{created}"
+                devlog.check_unused("with id — change the task text or criteria with patch_note",
+                                    description=description, ac=ac)
+                tid = devlog.normalize_id(id, "T")
                 if state is None:
                     raise devlog.DevlogError("state is required when id is given")
-                return devlog.set_task_state(t, id, state, reason, decision), id
-            result, rel = _dev_update(project, "TASK", _set)
-            return f"{result} set to [{state}] in {rel}"
+                if decision is not None:
+                    decision = devlog.normalize_id(decision, "D")
+                    devlog.check_known([decision], devlog.parse_decisions(_dev_body(slug, dev_dir, "DECISIONS")),
+                                       "DECISIONS")
+                text = devlog.set_task_state(text, tid, state, reason, decision)
+                rel, _ = _dev_save(slug, dev_dir, "TASK", text)
+                return f"{tid} set to [{state}] in {rel}"
         except devlog.DevlogError as e:
             return f"Error: {e}"
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
-    def dev_log(project: str, tasks: list[str], summary: str, implementation: str) -> str:
-        """Append a row to projects/<project>/dev/PROGRESS.md under today's date.
-
-        Args:
-            project: Project slug = lowercase project directory name.
-            tasks: Task IDs, e.g. ["T42"]; must exist in TASK.md.
-            summary: One sentence — what was done.
-            implementation: Files + change, commit hash, D<n> link — one line.
-        """
+    def dev_log(
+        project: _Project,
+        tasks: Annotated[_TaskIds, Field(description="Tasks worked on, e.g. ['T12', 'T13']; must exist in TASK.md")],
+        summary: Annotated[str, Field(description="What was done, one sentence")],
+        implementation: Annotated[str, Field(
+            description="Files + change, commit hash, D<n> link — one line. Commit before logging: "
+                        "the hash must be real, it is not checked")],
+    ) -> str:
+        """Append a row to the project's PROGRESS.md under today's date. The project must exist."""
         touch_fn()
         try:
-            known = devlog.parse_tasks(_dev_body(project, "TASK"))
-            missing = [t for t in tasks if t not in known]
-            if missing:
-                return f"Error: unknown task(s) {', '.join(missing)} — add them with dev_task first"
-            today = datetime.now().date().isoformat()
-            _, rel = _dev_update(project, "PROGRESS", lambda t: (
-                devlog.append_log(t, today, tasks, summary, implementation), None))
-            return f"Logged {', '.join(tasks)} in {rel}"
+            with _dev_lock:
+                slug, dev_dir = _dev_open(project)
+                ids = devlog.split_ids(tasks, "T")
+                devlog.check_known(ids, devlog.parse_tasks(_dev_body(slug, dev_dir, "TASK")), "TASK")
+                text = devlog.append_log(_dev_body(slug, dev_dir, "PROGRESS"), datetime.now().date().isoformat(),
+                                         ids, summary, implementation)
+                rel, _ = _dev_save(slug, dev_dir, "PROGRESS", text)
+                return f"Logged {', '.join(ids)} in {rel}"
         except devlog.DevlogError as e:
             return f"Error: {e}"
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
     def dev_decision(
-        project: str,
-        title: str | None = None,
-        context: str | None = None,
-        decision: str | None = None,
-        rejected: list[str] | None = None,
-        consequences: str | None = None,
-        tasks: list[str] | None = None,
-        status: str = "accepted",
-        id: str | None = None,
+        project: _Project,
+        title: Annotated[str | None, Field(description="Short title; required without id")] = None,
+        context: Annotated[str | None, Field(
+            description="Problem or constraint that forced the decision; required without id")] = None,
+        decision: Annotated[str | None, Field(
+            description="What was chosen (or tried, for status 'rejected'); required without id")] = None,
+        rejected: Annotated[list[str] | str | None, Field(
+            description="Alternatives not chosen, one per item (or per line of text), e.g. 'Option — why not'")] = None,
+        consequences: Annotated[str | None, Field(
+            description="What follows from it; for status 'rejected' why it failed")] = None,
+        tasks: Annotated[_TaskIds | None, Field(
+            description="Related tasks, e.g. ['T12']; must exist in TASK.md")] = None,
+        status: Annotated[str | None, Field(
+            description="'accepted' (default of a new decision), 'rejected' (tried and abandoned) or, "
+                        "only with id, 'superseded by D9'")] = "accepted",
+        id: Annotated[str | int | None, Field(
+            description="Existing decision whose status to change, e.g. 'D5'; omit to record a new one")] = None,
     ) -> str:
-        """Record a design decision in projects/<project>/dev/DECISIONS.md, or change its status.
+        """Record a design decision in the project's DECISIONS.md, or change the status of an existing one.
 
-        Without id: new D<next> (title, context, decision required), returns the ID.
-        rejected = alternatives not chosen, each 'Option — why not'.
-        status 'rejected' = approach tried and abandoned (decision = what was tried, consequences = why it failed).
-        With id: only sets status, e.g. 'superseded by D9'.
-
-        Args:
-            project: Project slug = lowercase project directory name.
+        Without id: adds a decision (title, context, decision required) and returns its ID;
+        starts the project when it is new.
+        With id: only sets status; no other parameter is allowed.
         """
         touch_fn()
         try:
-            if id is not None:
-                result, rel = _dev_update(project, "DECISIONS",
-                                          lambda t: (devlog.set_decision_status(t, id, status), id))
-                return f"{result} status set to [{status}] in {rel}"
-            today = datetime.now().date().isoformat()
-            result, rel = _dev_update(project, "DECISIONS", lambda t: devlog.add_decision(
-                t, today, title or "", context or "", decision or "", rejected, consequences, tasks, status))
-            return f"Added {result} to {rel}"
+            with _dev_lock:
+                slug, dev_dir = _dev_open(project, create=id is None)
+                text = _dev_body(slug, dev_dir, "DECISIONS")
+                if id is not None:
+                    devlog.check_unused("with id — only status can change", title=title, context=context,
+                                        decision=decision, rejected=rejected, consequences=consequences, tasks=tasks)
+                    did = devlog.normalize_id(id, "D")
+                    status = devlog.normalize_status(status or "")
+                    text = devlog.set_decision_status(text, did, status)
+                    rel, _ = _dev_save(slug, dev_dir, "DECISIONS", text)
+                    return f"{did} status set to [{status}] in {rel}"
+                ids = devlog.split_ids(tasks, "T")
+                devlog.check_known(ids, devlog.parse_tasks(_dev_body(slug, dev_dir, "TASK")), "TASK")
+                text, did = devlog.add_decision(
+                    text, datetime.now().date().isoformat(), title or "", context or "", decision or "",
+                    devlog.split_lines(rejected), consequences, ids, devlog.normalize_status(status or ""))
+                rel, created = _dev_save(slug, dev_dir, "DECISIONS", text)
+                return f"Added {did} to {rel}{created}"
         except devlog.DevlogError as e:
             return f"Error: {e}"
 
