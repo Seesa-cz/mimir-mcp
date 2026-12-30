@@ -20,7 +20,7 @@ mimir-mcp/                           ← git repo root (APP_DIR)
       store.py                       ← sqlite-vec + FTS5 BM25, hybrid RRF, category weights
       indexer.py                     ← file sync, frontmatter parsing, chunking, NotesWatcher
       tools.py                       ← all @mcp.tool() definitions
-      usage.py                       ← usage log: TrackedFastMCP.call_tool record per call, status classification, payload file
+      usage.py                       ← usage log: TrackedFastMCP.call_tool record per call, refusal of unknown dev_* parameters, status classification, payload file
       devlog.py                      ← dev history format: parse/render TASK, PROGRESS, DECISIONS
       server.py                      ← FastMCP, uvicorn, /health, Bearer auth middleware
       version_check.py               ← running version vs newest GitHub tag; periodic daemon, in-memory result
@@ -63,9 +63,9 @@ upgrade.sh            # prereq check (bash 4+, git, uv, curl; systemctl optional
 | `src/mimir/config.py` | Maps `MIMIR_*` env vars to typed `Config` dataclass. |
 | `src/mimir/store.py` | sqlite-vec+FTS5+sqlite3 vector store; dense cosine search (vec0 virtual table), BM25 keyword search (FTS5 `entries_fts`), hybrid RRF fusion with optional per-category `search_weight` applied to the fused score. `KNN_MAX` (4096) caps every knn `k`. Thread-safe via `RLock`. Embedding cache (`encode_cached`, `cache_get`/`cache_put`/`cache_prune`) in separate `embed_cache.db` with its own lock — unchanged chunk text is never re-encoded; bump `_CACHE_VERSION` when vectors for the same model change. |
 | `src/mimir/indexer.py` | File scanning, frontmatter parsing, per-section chunking, full/incremental sync, `NotesWatcher` (watchdog). Title derived from H1 heading; category derived from filesystem path relative to `write_dir`. `scan_schema()` reads `usage` + `search_weight` from `.mimir.yaml`; weight is inherited by sub-categories. |
-| `src/mimir/tools.py` | All `@mcp.tool()` definitions; search deduplicates results by file and prefixes results with one-line notices (available update, indexing in progress). Tools add call-specific usage fields with `usage.note()` (`search_notes`: `hits` with path/category/relevance/chunk, `results_n`, `top_relevance`, `notices`, `cold`). |
-| `src/mimir/devlog.py` | Pure functions (no I/O) for the dev history format in `projects/<slug>/dev/`: slug check, note skeletons, task parse/add/state change, progress rows under date headings, decision add/status. Ignores lines inside code fences; raises `DevlogError` on invalid input or duplicate IDs. |
-| `src/mimir/usage.py` | `TrackedFastMCP.call_tool` writes one v2 record per tool call to the `mimir.usage` logger — also for argument validation errors and unknown tools: `req` (unique), `host`, `server` version, `session` (`mcp-session-id`), `client` (clientInfo), `args` (strings >300 chars truncated, length in `args_len`), `status` (`classify()` maps returned text: ok/empty/not_found/ambiguous/denied/conflict/busy/invalid_args/error, plus unknown_tool), `resp_chars`, `duration_ms`, `result_summary` (150 chars, omitted when `hits` present), fields from `note()`. `setup()` expands `{host}`; `{month}` selects `MonthlyFileHandler` (new file per month, nothing deleted), otherwise `RotatingFileHandler`. `usage_log_detail=full` adds `mimir.usage.payloads` → `<stem>.payloads.jsonl`. |
+| `src/mimir/tools.py` | All `@mcp.tool()` definitions; search deduplicates results by file and prefixes results with one-line notices (available update, indexing in progress). Tools add call-specific usage fields with `usage.note()` (`search_notes`: `hits` with path/category/relevance/chunk, `results_n`, `top_relevance`, `notices`, `cold`). Dev history: `_dev_open` (slug, existence), `_dev_body` (read), `_dev_save` (write + missing notes, only after validation), `_dev_note` (is a path one of the four notes), all writes under one `_dev_lock` shared with `edit_note` / `patch_note`. |
+| `src/mimir/devlog.py` | Pure functions (no I/O) for the dev history format in `projects/<slug>/dev/`: input normalization (slug, IDs, lists, states), note skeletons, task parse/add/state change and the `## Open` / `## Archive` layout (`split_tasks`, `layout_tasks`), progress rows under date headings, decision add/status, tolerant readers for `dev_status` (`mismatches`, `decision_ranges`, `progress_rows`). Ignores lines inside code fences; raises `DevlogError` on invalid input or duplicate IDs. |
+| `src/mimir/usage.py` | `TrackedFastMCP.call_tool` writes one v2 record per tool call to the `mimir.usage` logger — also for argument validation errors and unknown tools: `req` (unique), `host`, `server` version, `session` (`mcp-session-id`), `client` (clientInfo), `args` (strings >300 chars truncated, length in `args_len`), `status` (`classify()` maps returned text: ok/empty/not_found/ambiguous/denied/conflict/busy/invalid_args/error, plus unknown_tool), `resp_chars`, `duration_ms`, `result_summary` (150 chars, omitted when `hits` present), fields from `note()`. A `dev_*` call with undeclared parameters is refused before the tool runs (FastMCP would drop them). `setup()` expands `{host}`; `{month}` selects `MonthlyFileHandler` (new file per month, nothing deleted), otherwise `RotatingFileHandler`. `usage_log_detail=full` adds `mimir.usage.payloads` → `<stem>.payloads.jsonl`. |
 | `src/mimir/server.py` | FastMCP (`usage.TrackedFastMCP`) + uvicorn wiring, `/health` endpoint, Host header check (loopback mode only), optional Bearer auth middleware (`/health` exempt), background sync and version-check daemons. |
 | `src/mimir/version_check.py` | Reads the running version once at start (`git describe`), compares it with the newest `vX.Y.Z` tag on GitHub over HTTPS at start and every interval; keeps the result in memory for `status()` (`/health`) and `update_notice()` (`search_notes` prefix). A failed check keeps the last known result. |
 
@@ -76,10 +76,10 @@ upgrade.sh            # prereq check (bash 4+, git, uv, curl; systemctl optional
 | `search_notes` | `(query="", k=5, tags=None, category=None, mode="hybrid")` — unknown `category` is an error, not an ignored filter |
 | `read_note` | `(path: str, offset: int = 0, limit: int \| None = None)` — lines; `offset<0` counts from the end; paginated output starts with `[lines X–Y of N]` |
 | `add_note` | `(path: str, tags: list[str], author: str, content: str)` |
-| `edit_note` | `(path: str, content: str, tags: list[str] \| None)` |
+| `edit_note` | `(path: str, content: str, tags: list[str] \| None = None, force: bool = False)` — `force` only for `TASK` / `PROGRESS` / `DECISIONS` in `projects/<slug>/dev/` |
 | `patch_note` | `(path: str, old: str, new: str, replace_all: bool = False)` |
 | `delete_note` | `(path: str)` |
-| `move_note` | `(path: str, new_path: str)` |
+| `move_note` | `(path: str, new_path: str)` — existing target refused |
 | `add_category` | `(category: str, usage: str)` |
 | `edit_category` | `(category: str, usage: str)` — update `usage`, preserving other `.mimir.yaml` keys |
 | `move_category` | `(category: str, new_category: str)` |
@@ -87,9 +87,10 @@ upgrade.sh            # prereq check (bash 4+, git, uv, curl; systemctl optional
 | `list_tags` | `()` |
 | `get_schema` | `()` — category tree from `.mimir.yaml` files, TTL-cached 30 s |
 | `reindex` | `()` — force full re-sync |
-| `dev_task` | `(project, id=None, description=None, ac=None, state=None, reason=None, decision=None)` — no `id` adds `T<n>`; with `id` sets state (`' ' ~ ! x -`) |
-| `dev_log` | `(project, tasks: list[str], summary, implementation)` — row under today's `## YYYY-MM-DD`; tasks must exist |
-| `dev_decision` | `(project, title=None, context=None, decision=None, rejected=None, consequences=None, tasks=None, status="accepted", id=None)` — no `id` adds `D<n>`; with `id` sets status |
+| `dev_status` | `(project)` — read only; mismatches, `STATUS`, open tasks, decisions with `offset`/`limit`, last 5 `PROGRESS` rows |
+| `dev_task` | `(project, id=None, description=None, ac=None, state=None, reason=None, decision=None)` — no `id` adds `T<n>` (`state` todo / in_progress); with `id` sets `state` (`' ' ~ ! x -` or alias), `ac` only when the task has none |
+| `dev_log` | `(project, tasks: list \| str \| int, summary, implementation)` — row under today's `## YYYY-MM-DD`; tasks must exist |
+| `dev_decision` | `(project, title=None, context=None, decision=None, rejected=None, consequences=None, tasks=None, status=None, id=None)` — no `id` adds `D<n>` (`status` accepted by default); with `id` only sets `status` (required) |
 
 ```
 GET /health  →  {"status":"ok"|"indexing","pid":N,"ip_add":str,"port":N,"notes":N,"chunks":N,"idle_seconds":N,"idle_timeout":N,"version":str,"latest_version":str|null,"update_available":bool,"update_check":"disabled"|"pending"|"ok"|"failed"}
@@ -133,9 +134,9 @@ GET /health  →  {"status":"ok"|"indexing","pid":N,"ip_add":str,"port":N,"notes
 ### Change the dev history format
 
 1. Change parse/render functions and regexes in `src/mimir/devlog.py`.
-2. Keep `tools.py` wrappers thin — they only scaffold, lock, load/save frontmatter and call `devlog`.
+2. Keep `tools.py` wrappers thin — under `_dev_lock` they open, validate through `devlog`, and call `_dev_save` last.
 3. Update `tests/test_devlog.py`, run `uv run pytest`.
-4. Existing notes in the vault are not migrated automatically.
+4. Existing notes in the vault are not migrated in bulk; `TASK.md` gets its sections on the next `dev_task` write.
 
 ### Run tests
 

@@ -169,10 +169,10 @@ Configuration is resolved in layers (later overrides earlier):
 | `search_notes(query, k?, tags?, category?, mode?)` | Semantic + keyword search across INDEX_DIR |
 | `read_note(path, offset?, limit?)` | Note content including frontmatter; `offset`/`limit` page by lines (`offset<0` = from the end) |
 | `add_note(path, tags, author, content)` | Create a new note in WRITE_DIR |
-| `edit_note(path, content, tags?)` | Replace note body |
+| `edit_note(path, content, tags?, force?)` | Replace note body; frontmatter at the start of `content` is dropped. `TASK`, `PROGRESS` and `DECISIONS` of a project need `force=True` |
 | `patch_note(path, old, new, replace_all?)` | Partial edit via substring replace |
 | `delete_note(path)` | Remove note from disk and index |
-| `move_note(path, new_path)` | Move or rename a note within WRITE_DIR |
+| `move_note(path, new_path)` | Move or rename a note within WRITE_DIR; an existing target is refused |
 | `add_category(category, usage)` | Create a new category directory |
 | `edit_category(category, usage)` | Update the usage guidance; other `.mimir.yaml` keys are preserved |
 | `move_category(category, new_category)` | Rename or move a category |
@@ -180,9 +180,10 @@ Configuration is resolved in layers (later overrides earlier):
 | `list_tags()` | All tags sorted by frequency |
 | `get_schema()` | Category tree from `.mimir.yaml` files |
 | `reindex()` | Force full re-sync |
-| `dev_task(project, id?, description?, ac?, state?, reason?, decision?)` | Add a task (returns `T<n>`) or change its state in the project's dev history |
+| `dev_status(project)` | Overview at the start of a session: mismatches, `STATUS`, open tasks, decisions with `offset`/`limit` for `read_note`, last 5 progress rows (read only) |
+| `dev_task(project, id?, description?, ac?, state?, reason?, decision?)` | Without `id` add a task (returns `T<n>`), with `id` change its state |
 | `dev_log(project, tasks, summary, implementation)` | Append a progress row under today's date |
-| `dev_decision(project, title?, context?, decision?, rejected?, consequences?, tasks?, status?, id?)` | Record a design decision (returns `D<n>`) or change its status |
+| `dev_decision(project, title?, context?, decision?, rejected?, consequences?, tasks?, status?, id?)` | Without `id` record a design decision (returns `D<n>`), with `id` change its status |
 
 ### Project dev history
 
@@ -192,14 +193,36 @@ Configuration is resolved in layers (later overrides earlier):
 | Note | Content | Written by |
 |------|---------|------------|
 | `STATUS.md` | Current state snapshot | `edit_note` (overwrite) |
-| `TASK.md` | `- [STATE] T<n> Description`, states `[ ]` todo, `[~]` in progress, `[!]` blocked, `[x]` done, `[-]` cancelled | `dev_task` |
+| `TASK.md` | `- [STATE] T<n> Description` in two sections: `## Open` by ID, `## Archive` by closing, newest last | `dev_task` |
 | `PROGRESS.md` | `## YYYY-MM-DD` + table `Task / Summary / Implementation` | `dev_log` |
 | `DECISIONS.md` | `## D<n> — date — title  [accepted\|rejected\|superseded by D<n>]` + Context / Decision / Rejected / Consequences / Tasks | `dev_decision` |
 
-The first `dev_*` call for a project creates the directory, its `.mimir.yaml` (`search_weight: 0.5`)
-and all four notes. IDs are allocated as max + 1; two machines adding a task to the same project at the
-same moment (vault synced by a file-sync service) can produce a duplicate ID — the tools then refuse
-to edit that note until it is fixed by hand.
+Task states — `dev_task` accepts the character or an alias, the file always holds the character:
+
+| State | Aliases | Needs |
+|-------|---------|-------|
+| `[ ]` | `todo` | – |
+| `[~]` | `in_progress`, `in-progress`, `wip` | – |
+| `[!]` | `blocked` | `reason` |
+| `[x]` | `done`, `completed` | – |
+| `[-]` | `cancelled`, `canceled` | `reason` or `decision` |
+
+- **New project:** only a new task or a new decision starts one (directory, `.mimir.yaml` with
+  `search_weight: 0.5`, all four notes) and the reply says so. Any other call on an unknown project is an
+  error listing similar slugs. Notes missing in an existing project are added by the next successful write.
+- **All or nothing:** a refused call (`Error: …`) changes no file. Unknown parameters, parameters without
+  meaning in the given mode and links to a missing `T<n>` / `D<n>` are errors.
+- **Lenient input:** `12`, `"12"` and `"t12"` mean `T12`; `ac` and `rejected` may be text with one item per
+  line, `tasks` text separated by lines, commas, semicolons or spaces.
+- **`TASK.md` sections:** a file without sections is split on the next `dev_task` write; tasks ticked by hand
+  are filed too. Content that is not a task moves above `## Open`.
+- **Protection:** `edit_note` refuses `TASK`, `PROGRESS` and `DECISIONS` without `force=True` and then reports
+  lost and duplicate IDs; small corrections go through `patch_note`. `add_note` cannot create the four notes.
+  `STATUS.md` is rewritten with plain `edit_note`, which warns when it is long or its `_Updated:` is not today.
+
+IDs are allocated as max + 1; two machines adding a task to the same project at the same moment (vault synced
+by a file-sync service) can produce a duplicate ID — `dev_task`, `dev_log` and `dev_decision` then refuse the
+affected note until it is fixed by hand (`dev_status` still works and reports it).
 
 ## Category system
 
