@@ -454,6 +454,13 @@ def duplicate_ids(ids: list[str]) -> list[str]:
     return [i for i, n in Counter(ids).items() if n > 1]
 
 
+def note_ids(kind: str, text: str) -> list[str]:
+    """All task / decision IDs of a TASK or DECISIONS body in file order, duplicates included."""
+    if kind == "TASK":
+        return [t.id for t in split_tasks(text)[1]]
+    return [f"D{m.group(1)}" for _, line in _unfenced(text.splitlines()) if (m := DECISION_RE.match(line))]
+
+
 def mismatches(status: str | None, tasks: list[Task], progress: str | None) -> list[str]:
     """Contradictions between STATUS and the other notes (None = missing note, nothing to compare)."""
     out = []

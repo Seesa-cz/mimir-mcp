@@ -1,7 +1,9 @@
 """MCP tool definitions for Mimir knowledge base."""
 
 from __future__ import annotations
+import contextlib
 import logging
+import re
 import shutil
 import threading
 import time
@@ -37,6 +39,21 @@ def _collect_weights(schema: dict) -> dict[str, float]:
             out[key] = w
         out.update(_collect_weights(info.get("subcategories", {})))
     return out
+
+
+_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
+
+
+def _strip_frontmatter(content: str) -> tuple[str, bool]:
+    """Remove a leading frontmatter block (a `---` block holding a YAML mapping); returns (body, removed)."""
+    m = _FRONTMATTER_RE.match(content)
+    if m:
+        try:
+            if isinstance(yaml.safe_load(m.group(1)), dict):
+                return content[m.end():].lstrip("\r\n"), True
+        except yaml.YAMLError:
+            pass
+    return content, False
 
 
 def _resolve_within(path_str: str, index_dir: Path, boundary: Path) -> Path | None:
@@ -219,6 +236,21 @@ def register_tools(mcp: FastMCP, cfg: Config, store: VectorStore, touch_fn) -> N
             )
         return notice + "\n\n---\n\n".join(parts)
 
+    _dev_lock = threading.Lock()    # serializes every write to projects/<slug>/dev/
+
+    def _dev_note(p: Path | None) -> tuple[str, str] | None:
+        """(slug, kind) when the path is one of the four notes in projects/<slug>/dev/, else None.
+
+        Case-insensitive: on Windows drives task.md opens TASK.md.
+        """
+        if p is None or not p.is_relative_to(cfg.write_dir):
+            return None
+        parts = p.relative_to(cfg.write_dir).parts
+        if len(parts) != 4 or parts[0].lower() != "projects" or parts[2].lower() != "dev":
+            return None
+        kind = Path(parts[3]).stem.upper()
+        return (parts[1].lower(), kind) if parts[3].lower().endswith(".md") and kind in devlog.KINDS else None
+
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
     def add_note(path: str, tags: list[str], author: str, content: str) -> str:
         """Save a new note to the knowledge base (writes to write_dir only).
@@ -237,6 +269,9 @@ def register_tools(mcp: FastMCP, cfg: Config, store: VectorStore, touch_fn) -> N
             return f"Path '{path}' is outside write_dir — cannot write."
         if not path.endswith(".md"):
             return "Path must end with .md"
+        if _dev_note(p):
+            return (f"Error: '{path}' belongs to the project dev history — add_note cannot create it. "
+                    "Call dev_task(project, description), it creates all the notes")
         if p.exists():
             return f"Note already exists: {path}"
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -262,7 +297,14 @@ def register_tools(mcp: FastMCP, cfg: Config, store: VectorStore, touch_fn) -> N
         touch_fn()
         p = _resolve_read(path, cfg.index_dir)
         if p is None:
-            return f"Note not found: {path}"
+            reply = f"Note not found: {path}"
+            target = _resolve_within(path, cfg.index_dir, cfg.write_dir)
+            dev = _dev_note(target)
+            if dev and _dev_exists(target.parent):
+                reply += f"\nProject '{dev[0]}' exists; its next dev_task / dev_log / dev_decision adds the missing note"
+            elif dev:
+                reply += f"\nThe {_dev_missing(dev[0])}"
+            return reply
         text = p.read_text()
         if offset == 0 and limit is None:
             return text
@@ -277,12 +319,23 @@ def register_tools(mcp: FastMCP, cfg: Config, store: VectorStore, touch_fn) -> N
         return f"[lines {start + 1}–{end} of {total}]\n" + "\n".join(lines[start:end])
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))
-    def edit_note(path: str, content: str, tags: list[str] | None = None) -> str:
+    def edit_note(
+        path: str,
+        content: str,
+        tags: list[str] | None = None,
+        force: Annotated[bool, Field(
+            description="Overwrite TASK, PROGRESS or DECISIONS of a project dev history. Only for a bulk repair "
+                        "that neither dev_* nor patch_note can do, after reading the whole file and with the "
+                        "user's consent")] = False,
+    ) -> str:
         """Replace the body of an existing note (write_dir only).
+
+        Project dev history: STATUS.md is rewritten with this tool; TASK, PROGRESS and DECISIONS are refused
+        without force — use dev_task / dev_log / dev_decision, or patch_note for a small correction.
 
         Args:
             path: Relative path as returned by search_notes.
-            content: New markdown body (frontmatter preserved).
+            content: New markdown body. The existing frontmatter is preserved; one at the start of content is dropped.
             tags: If provided, replaces the existing tags list.
         """
         touch_fn()
@@ -291,13 +344,42 @@ def register_tools(mcp: FastMCP, cfg: Config, store: VectorStore, touch_fn) -> N
             if _resolve_read(path, cfg.index_dir):
                 return f"Note '{path}' is outside write_dir — cannot edit."
             return f"Note not found: {path}"
-        post = frontmatter.load(str(p))
-        post.content = content
-        if tags is not None:
-            post["tags"] = tags
-        p.write_text(frontmatter.dumps(post))
-        index_file(p, cfg.index_dir, store, cfg.write_dir)
-        return f"Updated: {path}"
+        dev = _dev_note(p)
+        kind = dev[1] if dev else None
+        if kind in ("TASK", "PROGRESS", "DECISIONS") and not force:
+            tool = {"TASK": "dev_task", "PROGRESS": "dev_log", "DECISIONS": "dev_decision"}[kind]
+            return (f"Error: '{path}' is project dev history — nothing was written. Use {tool}, or patch_note for a "
+                    "small correction; force=True only for a bulk repair approved by the user")
+        content, stripped = _strip_frontmatter(content)
+        with _dev_lock if dev else contextlib.nullcontext():
+            post = frontmatter.load(str(p))
+            old = post.content
+            post.content = content
+            if tags is not None:
+                post["tags"] = tags
+            p.write_text(frontmatter.dumps(post))
+            index_file(p, cfg.index_dir, store, cfg.write_dir)
+        reply = f"Updated: {path}"
+        if stripped:
+            reply += "\nWarning: content started with frontmatter — it was dropped and the existing one kept" \
+                     " (change tags with the tags parameter)."
+        if kind in ("TASK", "DECISIONS"):
+            ids = devlog.note_ids(kind, content)
+            gone = [i for i in dict.fromkeys(devlog.note_ids(kind, old)) if i not in ids]
+            duplicate = devlog.duplicate_ids(ids)
+            if gone:
+                reply += f"\nWarning: IDs no longer in the note: {', '.join(gone)}"
+            if duplicate:
+                reply += f"\nWarning: duplicate IDs: {', '.join(duplicate)}"
+        if kind == "STATUS":
+            n = len(content.strip().splitlines())
+            if n > 35:
+                reply += f"\nWarning: STATUS has {n} lines — keep it a snapshot of at most 35 lines."
+            today = datetime.now().date().isoformat()
+            updated = devlog.updated_date(content)
+            if updated != today:
+                reply += f"\nWarning: _Updated: is {updated or 'missing or unreadable'} — expected _Updated: {today}_"
+        return reply
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))
     def patch_note(path: str, old: str, new: str, replace_all: bool = False) -> str:
@@ -315,14 +397,15 @@ def register_tools(mcp: FastMCP, cfg: Config, store: VectorStore, touch_fn) -> N
             if _resolve_read(path, cfg.index_dir):
                 return f"Note '{path}' is outside write_dir — cannot edit."
             return f"Note not found: {path}"
-        text = p.read_text()
-        count = text.count(old)
-        if count == 0:
-            return f"String not found in {path}"
-        if not replace_all and count > 1:
-            return f"Ambiguous: {count} occurrences — use replace_all=True or more context"
-        p.write_text(text.replace(old, new) if replace_all else text.replace(old, new, 1))
-        index_file(p, cfg.index_dir, store, cfg.write_dir)
+        with _dev_lock if _dev_note(p) else contextlib.nullcontext():
+            text = p.read_text()
+            count = text.count(old)
+            if count == 0:
+                return f"String not found in {path}"
+            if not replace_all and count > 1:
+                return f"Ambiguous: {count} occurrences — use replace_all=True or more context"
+            p.write_text(text.replace(old, new) if replace_all else text.replace(old, new, 1))
+            index_file(p, cfg.index_dir, store, cfg.write_dir)
         return f"Patched {count if replace_all else 1} occurrence(s) in {path}"
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))
@@ -344,7 +427,7 @@ def register_tools(mcp: FastMCP, cfg: Config, store: VectorStore, touch_fn) -> N
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))
     def move_note(path: str, new_path: str) -> str:
-        """Move or rename a note within write_dir. Updates category: frontmatter automatically.
+        """Move or rename a note within write_dir. An existing target is refused, never overwritten.
 
         Args:
             path: Current relative path as returned by search_notes.
@@ -362,6 +445,8 @@ def register_tools(mcp: FastMCP, cfg: Config, store: VectorStore, touch_fn) -> N
             return f"Target '{new_path}' is outside write_dir."
         if dst == src:
             return "Source and target are the same path."
+        if dst.exists():
+            return f"Note already exists: {new_path} — nothing was moved."
 
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_text(src.read_text())
@@ -372,7 +457,6 @@ def register_tools(mcp: FastMCP, cfg: Config, store: VectorStore, touch_fn) -> N
         return f"Moved: {path} → {new_path}"
 
     # ── Project dev history (projects/<slug>/dev/) ────────────────────────────
-    _dev_lock = threading.Lock()
 
     def _dev_dir(slug: str) -> Path:
         dev_dir = (cfg.write_dir / "projects" / slug / "dev").resolve()

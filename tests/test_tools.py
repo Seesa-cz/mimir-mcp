@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+from datetime import date
 from pathlib import Path
 
 import frontmatter
@@ -287,3 +288,88 @@ def test_dev_status_missing_parts(t):
     assert reply.count("(missing)") == 3 and "- [ ] T1 x" in reply
     assert "Similar projects: demo" in t["dev_status"]("demmo")
     assert tree(t) == before
+
+
+DEV = "kb/projects/demo/dev/"
+
+
+@pytest.fixture
+def demo(t):
+    """A project with T1, T2, D1 and one PROGRESS row."""
+    t["dev_task"]("demo", description="a")
+    t["dev_task"]("demo", description="b")
+    t["dev_decision"]("demo", title="t", context="c", decision="d")
+    t["dev_log"]("demo", "T1", "s", "i")
+    return t
+
+
+@pytest.fixture
+def lock_probe(demo, monkeypatch):
+    """Records whether _dev_lock was held at each index_file call (made right after the write)."""
+    fn = demo["dev_log"]
+    lock = fn.__closure__[fn.__code__.co_freevars.index("_dev_lock")].cell_contents
+    held = []
+    monkeypatch.setattr(tools, "index_file", lambda *a, **k: held.append(lock.locked()))
+    return held
+
+
+def test_edit_note_protects_dev_history(demo, lock_probe):
+    before = tree(demo)
+    for kind, tool in (("TASK", "dev_task"), ("PROGRESS", "dev_log"), ("DECISIONS", "dev_decision")):
+        reply = demo["edit_note"](f"{DEV}{kind}.md", "x")
+        assert reply.startswith("Error:") and tool in reply and "patch_note" in reply and "force=True" in reply
+    assert tree(demo) == before
+    reply = demo["edit_note"](DEV + "TASK.md", "- [ ] T2 b\n- [ ] T3 c\n- [ ] T3 d\n", force=True)
+    assert "no longer in the note: T1\n" in reply and reply.endswith("duplicate IDs: T3")
+    assert "no longer in the note: D1" in demo["edit_note"](DEV + "DECISIONS.md", "x", force=True)
+    assert demo["edit_note"](DEV + "PROGRESS.md", "x", force=True) == f"Updated: {DEV}PROGRESS.md"
+    assert lock_probe == [True] * 3
+
+
+def test_edit_status_warnings(demo, lock_probe):
+    today = f"_Updated: {date.today().isoformat()}_\n"
+    path = DEV + "STATUS.md"
+    assert demo["edit_note"](path, today) == f"Updated: {path}"
+    assert demo["edit_note"](path, today + "x\n" * 34) == f"Updated: {path}"
+    assert "36 lines" in demo["edit_note"](path, today + "x\n" * 35)
+    assert "_Updated: is missing" in demo["edit_note"](path, "# Status")
+    assert "_Updated: is 2020-01-01" in demo["edit_note"](path, "_Updated: 2020-01-01_")
+    assert lock_probe == [True] * 5
+
+
+def test_edit_note_drops_repeated_frontmatter(t):
+    t["add_note"]("kb/n.md", ["a"], "me", "# Title\n\ntext")
+    note = t["write_dir"] / "n.md"
+    before = note.read_text()
+    reply = t["edit_note"]("kb/n.md", t["read_note"]("kb/n.md").replace("- a", "- changed"))
+    assert "frontmatter" in reply and note.read_text() == before
+    for body in ("---\n\ntext\n\n---\nmore", "---\njust text\n---\nmore", "---\n: [bad\n---\nmore"):
+        assert t["edit_note"]("kb/n.md", body) == "Updated: kb/n.md"
+        assert frontmatter.load(str(note)).content == body
+
+
+def test_patch_note_on_dev_history_uses_the_lock(demo, lock_probe):
+    assert demo["patch_note"](DEV + "TASK.md", "T1 a", "T1 better").startswith("Patched 1")
+    assert lock_probe == [True]
+
+
+def test_dev_notes_are_created_only_by_dev_tools(demo):
+    before = tree(demo)
+    for kind in ("STATUS", "TASK", "PROGRESS", "DECISIONS"):
+        reply = demo["add_note"](f"kb/projects/new/dev/{kind}.md", [], "me", "x")
+        assert reply.startswith("Error:") and "dev_task(" in reply
+        reply = demo["read_note"](f"kb/projects/demoo/dev/{kind}.md")
+        assert reply.startswith("Note not found") and "Similar projects: demo" in reply and "dev_task(" in reply
+    assert tree(demo) == before
+    (demo["write_dir"] / "projects/demo/dev/STATUS.md").unlink()
+    assert "Project 'demo' exists" in demo["read_note"](DEV + "STATUS.md")
+    assert demo["read_note"]("kb/other.md") == "Note not found: kb/other.md"
+    assert demo["add_note"]("kb/projects/new/STATUS.md", [], "me", "x").startswith("Saved")
+
+
+def test_move_note_refuses_an_existing_target(t):
+    for name in "ab":
+        t["add_note"](f"kb/{name}.md", [], "me", name)
+    before = tree(t)
+    reply = t["move_note"]("kb/a.md", "kb/b.md")
+    assert usage.classify(reply) == "conflict" and tree(t) == before
