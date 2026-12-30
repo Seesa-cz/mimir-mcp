@@ -49,12 +49,16 @@ Manual alternative:
 ```bash
 mkdir -p ~/.config/mimir
 cat > ~/.config/mimir/config.yaml <<EOF
-index_dir: ~/obsidian          # read-only: your full vault
-write_dir: ~/obsidian/mimir-kb # read-write: AI writes only here
+# read-only: your full vault
+index_dir: ~/obsidian
+# read-write: AI writes only here
+write_dir: ~/obsidian/mimir-kb
 port: 65501
 EOF
 bash ~/.mimir/mimir.sh --start
 ```
+
+`write_dir` must exist before the start. Put comments in `config.yaml` on their own lines — text after a value becomes part of the value.
 
 On first start, `mimir.sh --start` downloads and caches the `paraphrase-multilingual-MiniLM-L12-v2` ONNX embedding model (~120 MB) — this may take a few minutes. Run it manually at least once before relying on autostart. Subsequent starts take ~20 seconds (model already cached).
 
@@ -62,7 +66,7 @@ Check the server is running:
 
 ```bash
 curl http://127.0.0.1:65501/health
-# {"status":"ok","pid":12345,"ip_add":"127.0.0.1","port":65501,"notes":42,"chunks":58,"idle_seconds":5,"idle_timeout":0,"version":"v1.1.2","latest_version":"v1.1.2","update_available":false,"update_check":"ok"}
+# {"status":"ok","pid":12345,"ip_add":"127.0.0.1","port":65501,"notes":42,"chunks":58,"idle_seconds":5,"idle_timeout":0,"version":"v1.3.0","latest_version":"v1.3.0","update_available":false,"update_check":"ok"}
 ```
 
 ## Update check
@@ -126,7 +130,7 @@ mimir.sh --reindex    # clear index DB and restart through mimir.service when en
 mimir.sh --config     # show resolved config with source per variable; the auth token value is hidden
 
 upgrade.sh --init     # scaffold write_dir with default categories
-upgrade.sh            # install/upgrade: prerequisite check → fresh: config prompt → uv sync → default categories → --start; existing: stop → git pull → uv self update → uv sync → --reindex (through mimir.service when enabled)
+upgrade.sh            # install/upgrade: prerequisite check → fresh: git pull → config prompt → uv sync → default categories → --start; existing: stop → git pull → uv self update → uv sync → --reindex (through mimir.service when enabled)
 ```
 
 > **Embedding cache:** embeddings are cached in `chroma_dir/embed_cache.db`, keyed by model and a hash of the chunk text. A full reindex re-encodes only chunks whose text is not in the cache, so `--reindex` / `upgrade.sh` take seconds instead of minutes once the cache is warm (the first run after installing, or after a model change, still encodes everything). Edited notes re-encode only their changed sections. Entries unused for 30 days are pruned after each sync. Delete `embed_cache.db` to force re-encoding everything.
@@ -166,7 +170,7 @@ Configuration is resolved in layers (later overrides earlier):
 
 | Tool | Description |
 |------|-------------|
-| `search_notes(query, k?, tags?, category?, mode?)` | Semantic + keyword search across INDEX_DIR |
+| `search_notes(query?, k?, tags?, category?, mode?)` | Semantic + keyword search across INDEX_DIR; without `query` lists notes by `tags` / `category` |
 | `read_note(path, offset?, limit?)` | Note content including frontmatter; `offset`/`limit` page by lines (`offset<0` = from the end) |
 | `add_note(path, tags, author, content)` | Create a new note in WRITE_DIR |
 | `edit_note(path, content, tags?, force?)` | Replace note body; frontmatter at the start of `content` is dropped. `TASK`, `PROGRESS` and `DECISIONS` of a project need `force=True` |
@@ -176,10 +180,10 @@ Configuration is resolved in layers (later overrides earlier):
 | `add_category(category, usage)` | Create a new category directory |
 | `edit_category(category, usage)` | Update the usage guidance; other `.mimir.yaml` keys are preserved |
 | `move_category(category, new_category)` | Rename or move a category |
-| `delete_category(category, force?)` | Delete a category (and optionally its notes) |
+| `delete_category(category, force?)` | Delete a category; `force` deletes the whole directory with its notes and any other files |
 | `list_tags()` | All tags sorted by frequency |
 | `get_schema()` | Category tree from `.mimir.yaml` files |
-| `reindex()` | Force full re-sync |
+| `reindex()` | Re-index notes changed since the last sync (for a full rebuild use `mimir.sh --reindex`) |
 | `dev_status(project)` | Overview at the start of a session: mismatches, `STATUS`, open tasks, decisions with `offset`/`limit` for `read_note`, last 5 progress rows (read only) |
 | `dev_task(project, id?, description?, ac?, state?, reason?, decision?)` | Without `id` add a task (returns `T<n>`), with `id` change its state |
 | `dev_log(project, tasks, summary, implementation)` | Append a progress row under today's date |
@@ -260,8 +264,8 @@ The weight multiplies the fused RRF score, so it bites harder than the number su
     session-logs/.mimir.yaml
 ```
 
-Hidden directories (`.obsidian`, `.trash`, `.git`) are skipped. Notes without frontmatter are indexed gracefully — title defaults to filename, tags default to empty.
+Hidden directories (`.obsidian`, `.trash`, `.git`) are skipped. Notes without frontmatter are indexed gracefully — the title comes from the first `# ` heading or else the filename, tags default to empty.
 
 ## What gets downloaded automatically
 
-On first `mimir.sh --start`, `uv` installs all Python dependencies into an isolated virtualenv (FastMCP, fastembed, sqlite-vec, uvicorn, watchdog, …). Then fastembed downloads the ONNX embedding model (~120 MB) from HuggingFace and caches it in `fastembed_cache_path` (default `~/.cache/fastembed`, persists across reinstalls). This happens once — subsequent starts skip both steps.
+On the first `upgrade.sh` or `mimir.sh --start`, `uv` installs all Python dependencies into an isolated virtualenv (FastMCP, fastembed, sqlite-vec, uvicorn, watchdog, …). Then fastembed downloads the ONNX embedding model (~120 MB) from HuggingFace and caches it in `fastembed_cache_path` (default `~/.cache/fastembed`, persists across reinstalls). This happens once — subsequent starts skip both steps.
