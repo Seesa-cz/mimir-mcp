@@ -8,15 +8,70 @@ import signal
 import threading
 import time
 from pathlib import Path
+from mcp.server.fastmcp import FastMCP
+from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from .config import load as load_config
+from .config import Config, load as load_config
 from .store import VectorStore
 from .indexer import sync, start_watcher, is_indexing
 from .tools import register_tools
 from . import usage, version_check
+
+
+def build_app(mcp: FastMCP, cfg: Config) -> Starlette:
+    """HTTP app with the Host header and Bearer token checks; register custom routes first.
+
+    Serve the returned object: every streamable_http_app() call creates a new app
+    without the middleware added here.
+    """
+    app = mcp.streamable_http_app()
+
+    # Host header check — defense against DNS-rebinding attacks against the
+    # loopback-only server (a page in the browser resolves an attacker-controlled
+    # domain to 127.0.0.1 and calls this server as if it were same-origin).
+    # Only enforced in loopback mode: with another bind_host the Host header is
+    # unpredictable (any interface address, name or proxy), and auth_token is
+    # mandatory there (see the startup check in main()).
+    if cfg.bind_host == "127.0.0.1":
+        allowed_hosts = {
+            f"127.0.0.1:{cfg.port}", f"localhost:{cfg.port}", f"[::1]:{cfg.port}",
+        }
+
+        class HostCheckMiddleware(BaseHTTPMiddleware):
+            async def dispatch(self, request: Request, call_next):
+                if request.headers.get("host", "") not in allowed_hosts:
+                    return JSONResponse(
+                        {"error": "forbidden", "detail": "Invalid Host header"},
+                        status_code=403,
+                    )
+                return await call_next(request)
+
+        app.add_middleware(HostCheckMiddleware)
+
+    # Bearer token check on every request except /health.
+    # When auth_token is None/empty, auth is disabled (loopback only).
+    if cfg.auth_token:
+        expected = f"Bearer {cfg.auth_token}".encode()
+
+        class AuthMiddleware(BaseHTTPMiddleware):
+            async def dispatch(self, request: Request, call_next):
+                if request.url.path == "/health":
+                    return await call_next(request)
+                # Bytes: compare_digest raises on non-ASCII str
+                auth = request.headers.get("Authorization", "").encode("latin-1")
+                if not hmac.compare_digest(auth, expected):
+                    return JSONResponse(
+                        {"error": "unauthorized", "detail": "Invalid or missing Bearer token"},
+                        status_code=401,
+                    )
+                return await call_next(request)
+
+        app.add_middleware(AuthMiddleware)
+
+    return app
 
 
 def main() -> None:
@@ -71,7 +126,9 @@ def main() -> None:
     threading.Thread(target=_initial_sync, daemon=True).start()
     version_check.start_update_checks(cfg.upgrade_check, cfg.upgrade_check_interval)
 
-    mcp = usage.TrackedFastMCP("mimir")
+    # FastMCP derives its own Host header check from `host`: only loopback names are
+    # accepted with the default 127.0.0.1, so it must know the real bind address.
+    mcp = usage.TrackedFastMCP("mimir", host=cfg.bind_host, port=cfg.port)
 
     _last_activity = [time.monotonic()]
 
@@ -79,46 +136,6 @@ def main() -> None:
         _last_activity[0] = time.monotonic()
 
     register_tools(mcp, cfg, store, touch)
-
-    # Host header check — defense against DNS-rebinding attacks against the
-    # loopback-only server (a page in the browser resolves an attacker-controlled
-    # domain to 127.0.0.1 and calls this server as if it were same-origin).
-    # Only enforced in loopback mode: in reverse-proxy mode (bind_host=0.0.0.0)
-    # the Host header is proxy-controlled and unpredictable, and auth_token is
-    # already mandatory there (see startup check above).
-    if cfg.bind_host == "127.0.0.1":
-        _allowed_hosts = {
-            f"127.0.0.1:{cfg.port}", f"localhost:{cfg.port}", f"[::1]:{cfg.port}",
-        }
-
-        class HostCheckMiddleware(BaseHTTPMiddleware):
-            async def dispatch(self, request: Request, call_next):
-                if request.headers.get("host", "") not in _allowed_hosts:
-                    return JSONResponse(
-                        {"error": "forbidden", "detail": "Invalid Host header"},
-                        status_code=403,
-                    )
-                return await call_next(request)
-
-        mcp.streamable_http_app().add_middleware(HostCheckMiddleware)
-
-    # Auth middleware — Bearer token check on every request except /health.
-    # When auth_token is None/empty, auth is disabled (backward compatible).
-    if cfg.auth_token:
-        class AuthMiddleware(BaseHTTPMiddleware):
-            async def dispatch(self, request: Request, call_next):
-                if request.url.path == "/health":
-                    return await call_next(request)
-                auth = request.headers.get("Authorization", "")
-                if not hmac.compare_digest(auth, f"Bearer {cfg.auth_token}"):
-                    return JSONResponse(
-                        {"error": "unauthorized", "detail": "Invalid or missing Bearer token"},
-                        status_code=401,
-                    )
-                return await call_next(request)
-
-        mcp.streamable_http_app().add_middleware(AuthMiddleware)
-        log.warning("Bearer token auth enabled (skip /health)")
 
     # Health endpoint
     @mcp.custom_route("/health", methods=["GET"])
@@ -135,6 +152,10 @@ def main() -> None:
             "idle_timeout": cfg.idle_timeout,
             **version_check.status(),
         })
+
+    app = build_app(mcp, cfg)
+    if cfg.auth_token:
+        log.warning("Bearer token auth enabled (skip /health)")
 
     # Idle shutdown monitor
     def _shutdown_monitor():
@@ -166,7 +187,7 @@ def main() -> None:
 
     try:
         uvicorn.run(
-            mcp.streamable_http_app(),
+            app,
             host=cfg.bind_host,
             port=cfg.port,
             log_level=cfg.log_level.lower(),

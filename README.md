@@ -85,6 +85,23 @@ claude mcp add --transport http --scope user mimir-kb http://127.0.0.1:65501/mcp
 
 This writes the server entry to `~/.claude.json`. Use the same server name (`mimir-kb`) across all clients — the name becomes the tool prefix (`mcp__mimir-kb__search_notes`), and mixing names makes past sessions hard to search. After this, Mimir's tools are available in every Claude Code session.
 
+### Remote access
+
+By default the server listens only on `127.0.0.1`. To reach it from other machines, generate a token with `openssl rand -hex 32`, add both options to `~/.config/mimir/config.yaml` and restart the server:
+
+```yaml
+bind_host: 0.0.0.0
+auth_token: <token>
+```
+
+Keep the file private (`chmod 600 ~/.config/mimir/config.yaml`). The server refuses to start on a non-loopback address without a token, and every request except `/health` needs it — also from the same machine:
+
+```bash
+claude mcp add --transport http --scope user mimir-kb http://<server>:65501/mcp --header "Authorization: Bearer <token>"
+```
+
+The server speaks plain HTTP, so the token and the notes travel unencrypted. Outside a trusted network, put a TLS reverse proxy or a VPN in front of it.
+
 ## Autostart with systemd (Linux / WSL2)
 
 Create `~/.config/systemd/user/mimir.service`:
@@ -162,7 +179,7 @@ Configuration is resolved in layers (later overrides earlier):
 | `upgrade_check` | no | `true` | Compare the running version with GitHub (`false` = off) |
 | `upgrade_check_interval_minutes` | no | `360` | Update check interval (0 = only at server start) |
 | `auth_token` | no | `""` | Bearer token; empty = no auth (local only) |
-| `bind_host` | no | `127.0.0.1` | Listen address; `0.0.0.0` for reverse-proxy setups — requires `auth_token` to be set; `/health`, including the version, stays readable without the token |
+| `bind_host` | no | `127.0.0.1` | Listen address; `0.0.0.0` for all interfaces (see [Remote access](#remote-access)) — requires `auth_token` to be set; `/health`, including the version, stays readable without the token |
 
 > **Model note:** `model` must be a [fastembed](https://qdrant.github.io/fastembed/)-compatible ONNX embedding model — not a generative LLM. See `config.yaml.template` for alternatives (e.g. `BAAI/bge-small-en-v1.5` for English-only, faster). After changing the model, restart the server or run `mimir.sh --reindex`: `mimir.sh` detects the change, clears `chroma_dir` and rebuilds the index, because embeddings from different models are incompatible.
 

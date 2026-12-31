@@ -26,7 +26,7 @@ class Config:
     usage_log_file: Path   # structured JSONL log of MCP tool calls; may contain {host} / {month}
     usage_log_detail: str  # "summary" | "full" (full args + responses to *.payloads.jsonl)
     auth_token: str | None  # Bearer token for auth; None = no auth (local only)
-    bind_host: str          # "127.0.0.1" (default) or "0.0.0.0" (with proxy/Caddy)
+    bind_host: str          # "127.0.0.1" (default) or "0.0.0.0" (all interfaces, needs auth_token)
     upgrade_check: bool     # compare the running version with GitHub
     upgrade_check_interval: int  # seconds; 0 = only at server start
 

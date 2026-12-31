@@ -11,7 +11,7 @@ mimir-mcp/                           ← git repo root (APP_DIR)
   uv.lock
   README.md                          ← user documentation: install, config, tools
   CODEBASE.md                        ← this file
-  tests/                             ← pytest: devlog format, tools on a temp vault, usage log, version check, config.yaml parsing
+  tests/                             ← pytest: devlog format, tools on a temp vault, usage log, version check, config.yaml parsing, HTTP access checks
   src/
     mimir_config.sh                  ← shared bash library: 3-layer config resolution
     mimir/                           ← Python package
@@ -66,7 +66,7 @@ upgrade.sh            # prereq check (bash 4+, git, uv, curl; systemctl optional
 | `src/mimir/tools.py` | All `@mcp.tool()` definitions; search deduplicates results by file and prefixes results with one-line notices (available update, indexing in progress). Tools add call-specific usage fields with `usage.note()` (`search_notes`: `hits` with path/category/relevance/chunk, `results_n`, `top_relevance`, `notices`, `cold`). Dev history: `_dev_open` (slug, existence), `_dev_body` (read), `_dev_save` (write + missing notes, only after validation), `_dev_note` (is a path one of the four notes), all writes under one `_dev_lock` shared with `edit_note` / `patch_note`. |
 | `src/mimir/devlog.py` | Pure functions (no I/O) for the dev history format in `projects/<slug>/dev/`: input normalization (slug, IDs, lists, states), note skeletons, task parse/add/state change and the `## Open` / `## Archive` layout (`split_tasks`, `layout_tasks`), progress rows under date headings, decision add/status, tolerant readers for `dev_status` (`mismatches`, `decision_ranges`, `progress_rows`). Ignores lines inside code fences; raises `DevlogError` on invalid input or duplicate IDs. |
 | `src/mimir/usage.py` | `TrackedFastMCP.call_tool` writes one v2 record per tool call to the `mimir.usage` logger — also for argument validation errors and unknown tools: `req` (unique), `host`, `server` version, `session` (`mcp-session-id`), `client` (clientInfo), `args` (strings >300 chars truncated, length in `args_len`), `status` (`classify()` maps returned text: ok/empty/not_found/ambiguous/denied/conflict/busy/invalid_args/error, plus unknown_tool), `resp_chars`, `duration_ms`, `result_summary` (150 chars, omitted when `hits` present), fields from `note()`. A `dev_*` call with undeclared parameters is refused before the tool runs (FastMCP would drop them). `setup()` expands `{host}`; `{month}` selects `MonthlyFileHandler` (new file per month, nothing deleted), otherwise `RotatingFileHandler`. `usage_log_detail=full` adds `mimir.usage.payloads` → `<stem>.payloads.jsonl`. |
-| `src/mimir/server.py` | FastMCP (`usage.TrackedFastMCP`) + uvicorn wiring, `/health` endpoint, Host header check (loopback mode only), optional Bearer auth middleware (`/health` exempt), startup and periodic sync, file watcher, version-check and idle-shutdown daemons. Refuses to start on a `bind_host` other than `127.0.0.1` without `auth_token`. |
+| `src/mimir/server.py` | FastMCP (`usage.TrackedFastMCP`) + uvicorn wiring, `/health` endpoint, `build_app()` = the served app with Host header check (loopback mode only) and optional Bearer auth middleware (`/health` exempt), startup and periodic sync, file watcher, version-check and idle-shutdown daemons. Refuses to start on a `bind_host` other than `127.0.0.1` without `auth_token`. |
 | `src/mimir/version_check.py` | Reads the running version once at start (`git describe`), compares it with the newest `vX.Y.Z` tag on GitHub over HTTPS at start and every interval; keeps the result in memory for `status()` (`/health`) and `update_notice()` (`search_notes` prefix). A failed check keeps the last known result. |
 
 ## API / Interface
@@ -116,7 +116,7 @@ GET /health  →  {"status":"ok"|"indexing","pid":N,"ip_add":str,"port":N,"notes
 | `MIMIR_USAGE_LOG_FILE` | no | `<app_dir>/usage.jsonl` | JSONL log of MCP tool calls; `{host}` = hostname, `{month}` = `YYYY-MM` (monthly files, no rotation); without `{month}` rotated via `MIMIR_MAX_LOG_MB`/`MIMIR_MAX_LOG_FILES`. |
 | `MIMIR_USAGE_LOG_DETAIL` | no | `summary` | `full` = also write full args + responses to `<stem>.payloads.jsonl`. |
 | `MIMIR_AUTH_TOKEN` | no | `""` | Bearer token; empty = no auth (local only). |
-| `MIMIR_BIND_HOST` | no | `127.0.0.1` | Listen address; `0.0.0.0` for reverse-proxy setups, requires `MIMIR_AUTH_TOKEN`. |
+| `MIMIR_BIND_HOST` | no | `127.0.0.1` | Listen address; `0.0.0.0` for all interfaces, requires `MIMIR_AUTH_TOKEN`. |
 | `MIMIR_UPGRADE_CHECK` | no | `true` | Compare the running version with GitHub (`false` = off). |
 | `MIMIR_UPGRADE_CHECK_INTERVAL` | no | `360` | Update check interval in minutes (0 = only at server start). |
 | `MIMIR_FASTEMBED_CACHE` | no | `~/.cache/fastembed` | ONNX model cache dir; exported as `FASTEMBED_CACHE_PATH` (bash-only, not in config.py). |

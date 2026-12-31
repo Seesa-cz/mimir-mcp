@@ -21,8 +21,8 @@
 #                                       # placeholders: {host} = hostname, {month} = YYYY-MM (monthly files, never deleted)
 #                                       # e.g. ~/Sync/mimir-usage/usage-{host}-{month}.jsonl
 #   usage_log_detail: summary           # summary | full (full args + responses to <usage_log_file>.payloads.jsonl)
-#   auth_token:                         # Bearer token; empty = no auth (local only)
-#   bind_host: 127.0.0.1                # 127.0.0.1 (local only) | 0.0.0.0 (with proxy/Caddy)
+#   auth_token:                         # Bearer token (e.g. openssl rand -hex 32); empty = no auth (local only)
+#   bind_host: 127.0.0.1                # 127.0.0.1 (local only) | 0.0.0.0 (all interfaces, requires auth_token)
 #   upgrade_check: true                 # compare the running version with GitHub
 #   upgrade_check_interval_minutes: 360 # 0 = only at server start
 
